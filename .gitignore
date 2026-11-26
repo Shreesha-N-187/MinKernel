@@ -1,0 +1,41 @@
+# Build output
+/build/
+/dist/
+*.o
+*.a
+*.so
+*.elf
+*.bin
+*.iso
+*.img
+*.map
+
+# Debug and crash output
+*.log
+*.dump
+*.core
+core
+
+# Temporary files
+*.tmp
+*.swp
+*.swo
+*~
+
+# Editor and IDE settings
+.vscode/
+.idea/
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
