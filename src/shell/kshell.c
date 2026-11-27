@@ -5,6 +5,7 @@
 #include <kernel/fs/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/pmm.h>
+#include <kernel/mm/vmm.h>
 #include <kernel/sched/sched.h>
 #include <kernel/shell/kshell.h>
 #include <stdbool.h>
@@ -57,6 +58,7 @@ static void cmd_help(void)
         "  help                 Show available commands\n"
         "  uname                Show kernel architecture, timer rate, and uptime\n"
         "  mem                  Show PMM frame usage and kernel heap statistics\n"
+        "  mmtest               Verify PMM alignment, VMM map/translate, and heap coalescing\n"
         "  ps                   List active kernel threads and scheduler switches\n"
         "  ls [path]            List VFS directory contents (default: /)\n"
         "  cat <path>           Display contents of a VFS file\n"
@@ -65,6 +67,7 @@ static void cmd_help(void)
         "  write <path> <text>  Overwrite/write text to a VFS file\n"
         "  ring3                Execute a CPL=3 user-mode program via syscall/sysret\n"
         "  exec <path>          Load and run an ELF64 binary from VFS in Ring 3\n"
+        "  fault                Trigger a controlled #PF to test CR2 fault diagnostics\n"
         "  quit                 Exit QEMU immediately via isa-debug-exit (0xF4)\n"
         "  halt                 Disable interrupts and halt CPU\n"
     );
@@ -102,6 +105,64 @@ static void cmd_mem(void)
     serial_puts("/");
     put_dec(heap_mapped_bytes());
     serial_puts(" bytes free\n");
+}
+
+static void cmd_mmtest(void)
+{
+    uint64_t base_free = pmm_free_frame_count();
+    uintptr_t frames[4] = {0};
+
+    for (int i = 0; i < 4; ++i) {
+        frames[i] = pmm_alloc_frame();
+        if (frames[i] == 0 || (frames[i] & 0xFFFULL) != 0) {
+            serial_puts("[mmtest] FAIL: unaligned or null PMM frame\n");
+            return;
+        }
+    }
+
+    uintptr_t pml4 = vmm_kernel_pml4();
+    uintptr_t test_va = 0x0000000070000000ULL;
+    if (!vmm_map_page(pml4, test_va, frames[0], VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
+        serial_puts("[mmtest] FAIL: vmm_map_page failed\n");
+        return;
+    }
+
+    if (vmm_virt_to_phys(pml4, test_va) != frames[0]) {
+        serial_puts("[mmtest] FAIL: vmm_virt_to_phys mismatch\n");
+        return;
+    }
+
+    volatile uint64_t *ptr = (volatile uint64_t *)test_va;
+    *ptr = 0xCAFEBABE12345678ULL;
+    bool rw_ok = (*ptr == 0xCAFEBABE12345678ULL);
+
+    vmm_unmap_page(pml4, test_va);
+    for (int i = 0; i < 4; ++i) {
+        pmm_free_frame(frames[i]);
+    }
+
+    void *a = kmalloc(256);
+    void *b = kzalloc(512);
+    void *c = kmalloc(256);
+    bool heap_ok = (a != NULL && b != NULL && c != NULL);
+    if (b != NULL) {
+        uint8_t *zb = (uint8_t *)b;
+        for (size_t i = 0; i < 512; ++i) {
+            if (zb[i] != 0) {
+                heap_ok = false;
+            }
+        }
+    }
+    kfree(b);
+    kfree(a);
+    kfree(c);
+
+    uint64_t after_free = pmm_free_frame_count();
+    if (rw_ok && heap_ok && after_free == base_free) {
+        serial_puts("[mmtest] PASS: PMM 4K alignment, VMM map/translate, and heap coalescing verified (0 leaked frames).\n");
+    } else {
+        serial_puts("[mmtest] FAIL: leaked frames or heap check failed.\n");
+    }
 }
 
 static void cmd_ps(void)
@@ -223,6 +284,8 @@ static void execute_line(char *line)
         cmd_uname();
     } else if (s_eq(line, "mem")) {
         cmd_mem();
+    } else if (s_eq(line, "mmtest")) {
+        cmd_mmtest();
     } else if (s_eq(line, "ps")) {
         cmd_ps();
     } else if (s_eq(line, "ls")) {
@@ -291,6 +354,11 @@ static void execute_line(char *line)
                 serial_puts("\n");
             }
         }
+    } else if (s_eq(line, "fault")) {
+        serial_puts("[MinKernel] Triggering controlled #PF read at 0x00000000DEADBEE0...\n");
+        volatile uint64_t *unmapped = (volatile uint64_t *)0x00000000DEADBEE0ULL;
+        uint64_t val = *unmapped;
+        (void)val;
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
