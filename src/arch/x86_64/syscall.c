@@ -14,6 +14,7 @@
 #define IA32_FMASK_MSR  0xC0000084U
 #define EFER_SCE_BIT    (1ULL << 0)
 
+#define USER_ADDR_MAX    0x0000800000000000ULL
 #define USER_CODE_VADDR  0x0000000000400000ULL
 #define USER_STACK_VADDR 0x0000000000800000ULL
 
@@ -26,6 +27,7 @@ uint64_t syscall_user_rsp = 0;
 static uint64_t saved_kernel_return_rsp = 0;
 static volatile uint64_t last_user_exit_code = 0;
 static volatile bool user_exited = false;
+static volatile bool in_usermode = false;
 
 static inline uint64_t rdmsr(uint32_t msr)
 {
@@ -38,6 +40,79 @@ static inline uint64_t rdmsr(uint32_t msr)
 static inline void wrmsr(uint32_t msr, uint64_t val)
 {
     __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
+}
+
+static inline uintptr_t read_active_cr3(void)
+{
+    uintptr_t cr3 = 0;
+    __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
+    return cr3;
+}
+
+static bool user_range_valid(uintptr_t addr, size_t len)
+{
+    if (addr == 0 || addr < 0x1000ULL || len == 0 || len > 4096ULL) {
+        return false;
+    }
+    if (addr > USER_ADDR_MAX || len > (USER_ADDR_MAX - addr)) {
+        return false;
+    }
+
+    uintptr_t cr3 = read_active_cr3();
+    uintptr_t start_page = addr & ~(PAGE_SIZE - 1ULL);
+    uintptr_t end_addr = addr + len - 1ULL;
+    uintptr_t end_page = end_addr & ~(PAGE_SIZE - 1ULL);
+
+    for (uintptr_t page = start_page; page <= end_page; page += PAGE_SIZE) {
+        if (vmm_virt_to_phys(cr3, page) == 0) {
+            return false;
+        }
+        if (page == end_page) {
+            break;
+        }
+    }
+    return true;
+}
+
+__attribute__((noreturn))
+static void unwind_to_kernel_caller(uint64_t exit_code)
+{
+    last_user_exit_code = exit_code;
+    user_exited = true;
+    in_usermode = false;
+
+    __asm__ volatile (
+        "cli\n\t"
+        "mov $0x10, %%ax\n\t"
+        "mov %%ax, %%ds\n\t"
+        "mov %%ax, %%es\n\t"
+        "mov %%ax, %%fs\n\t"
+        "mov %%ax, %%gs\n\t"
+        "mov %0, %%rsp\n\t"
+        "pop %%r15\n\t"
+        "pop %%r14\n\t"
+        "pop %%r13\n\t"
+        "pop %%r12\n\t"
+        "pop %%rbx\n\t"
+        "pop %%rbp\n\t"
+        "sti\n\t"
+        "ret\n\t"
+        :
+        : "r"(saved_kernel_return_rsp)
+        : "ax", "memory"
+    );
+    __builtin_unreachable();
+}
+
+__attribute__((noreturn))
+void usermode_abort_from_fault(uint64_t vector)
+{
+    if (in_usermode && saved_kernel_return_rsp != 0) {
+        unwind_to_kernel_caller(128ULL + vector);
+    }
+    for (;;) {
+        __asm__ volatile ("cli; hlt");
+    }
 }
 
 void syscall_init(void)
@@ -60,8 +135,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             int fd = (int)arg1;
             const char *buf = (const char *)(uintptr_t)arg2;
             size_t len = (size_t)arg3;
-            if ((fd != 1 && fd != 2) || buf == NULL ||
-                (uintptr_t)buf >= 0x0000800000000000ULL || len > 4096) {
+            if ((fd != 1 && fd != 2) || !user_range_valid((uintptr_t)buf, len)) {
                 return (uint64_t)-1;
             }
             for (size_t i = 0; i < len; ++i) {
@@ -81,33 +155,11 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             return 0;
 
         case SYS_EXIT:
-            last_user_exit_code = arg1;
-            user_exited = true;
-            __asm__ volatile ("cli");
-            __asm__ volatile (
-                "mov $0x10, %%ax\n\t"
-                "mov %%ax, %%ds\n\t"
-                "mov %%ax, %%es\n\t"
-                "mov %%ax, %%fs\n\t"
-                "mov %%ax, %%gs\n\t"
-                "mov %0, %%rsp\n\t"
-                "pop %%r15\n\t"
-                "pop %%r14\n\t"
-                "pop %%r13\n\t"
-                "pop %%r12\n\t"
-                "pop %%rbx\n\t"
-                "pop %%rbp\n\t"
-                "sti\n\t"
-                "ret\n\t"
-                :
-                : "r"(saved_kernel_return_rsp)
-                : "ax", "memory"
-            );
-            return 0;
+            unwind_to_kernel_caller(arg1);
 
         case SYS_SYSINFO: {
             k_sysinfo_t *info = (k_sysinfo_t *)(uintptr_t)arg1;
-            if (info == NULL || (uintptr_t)info >= 0x0000800000000000ULL) {
+            if (!user_range_valid((uintptr_t)info, sizeof(k_sysinfo_t))) {
                 return (uint64_t)-1;
             }
             info->ticks = lapic_timer_ticks();
@@ -157,8 +209,10 @@ bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_co
 
     user_exited = false;
     last_user_exit_code = 0;
+    in_usermode = true;
 
     launch_and_capture_ring3(user_rip, user_rsp);
+    in_usermode = false;
 
     kfree(kstack);
     if (exit_code_out != NULL) {

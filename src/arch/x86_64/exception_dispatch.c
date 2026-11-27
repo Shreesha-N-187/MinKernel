@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "kernel/arch/x86_64/exception_frame.h"
+#include "kernel/arch/x86_64/syscall.h"
 #include "kernel/drivers/serial.h"
 
 static const char *const exception_names[32] = {
@@ -80,6 +81,25 @@ static void print_page_fault_details(uint64_t err)
 __attribute__((noreturn))
 void exception_dispatch(struct x86_64_exception_frame *frame)
 {
+    bool from_user = (frame->cs & 0x3ULL) == 3ULL;
+
+    if (from_user) {
+        serial_puts("\n[MinKernel] User process fault (CPL=3): ");
+        if (frame->vector < 32) {
+            serial_puts(exception_names[frame->vector]);
+        } else {
+            serial_puts("Unknown Vector");
+        }
+        serial_puts(" RIP=");
+        serial_put_hex64(frame->rip);
+        if (frame->vector == 14) {
+            serial_puts(" CR2=");
+            serial_put_hex64(read_cr2());
+        }
+        serial_puts(" -> terminating user task.\n");
+        usermode_abort_from_fault(frame->vector);
+    }
+
     serial_puts("\n[MinKernel] FATAL CPU EXCEPTION\n");
     serial_puts("  Exception  : ");
     if (frame->vector < 32) {

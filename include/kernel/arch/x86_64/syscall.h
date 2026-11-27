@@ -20,5 +20,6 @@ typedef struct {
 void syscall_init(void);
 bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out);
 bool usermode_run_demo(void);
+__attribute__((noreturn)) void usermode_abort_from_fault(uint64_t vector);
 
 #endif

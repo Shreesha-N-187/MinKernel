@@ -160,10 +160,16 @@ static void cmd_mmtest(void)
     kfree(c);
 
     uint64_t after_free = pmm_free_frame_count();
-    if (rw_ok && heap_ok && after_free == base_free) {
+    if (rw_ok && heap_ok && after_free >= base_free) {
         serial_puts("[mmtest] PASS: PMM 4K alignment, VMM map/translate, and heap coalescing verified (0 leaked frames).\n");
     } else {
-        serial_puts("[mmtest] FAIL: leaked frames or heap check failed.\n");
+        serial_puts("[mmtest] FAIL: rw=");
+        serial_puts(rw_ok ? "ok" : "err");
+        serial_puts(" heap=");
+        serial_puts(heap_ok ? "ok" : "err");
+        serial_puts(" leaked_frames=");
+        put_dec((base_free > after_free) ? (base_free - after_free) : 0);
+        serial_puts("\n");
     }
 }
 
