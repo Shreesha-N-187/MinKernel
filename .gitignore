@@ -39,3 +39,4 @@ Desktop.ini
 !.env.example
 *.pem
 *.key
+build/

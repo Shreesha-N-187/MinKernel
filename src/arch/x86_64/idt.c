@@ -24,3 +24,13 @@ bool idt_set_gate(
 
     return true;
 }
+
+void idt_load(void)
+{
+    struct idtr idtr_descriptor = {
+        .limit = (uint16_t)(sizeof(idt) - 1),
+        .base = (uint64_t)(uintptr_t)idt
+    };
+
+    __asm__ volatile ("lidt %0" : : "m"(idtr_descriptor));
+}

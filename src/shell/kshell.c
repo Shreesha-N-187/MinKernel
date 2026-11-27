@@ -1,0 +1,357 @@
+#include <kernel/arch/x86_64/lapic.h>
+#include <kernel/arch/x86_64/syscall.h>
+#include <kernel/exec/elf.h>
+#include <kernel/drivers/serial.h>
+#include <kernel/fs/vfs.h>
+#include <kernel/mm/heap.h>
+#include <kernel/mm/pmm.h>
+#include <kernel/sched/sched.h>
+#include <kernel/shell/kshell.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define KSHELL_LINE_MAX 256
+
+static size_t s_len(const char *s)
+{
+    size_t n = 0;
+    while (s != NULL && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static bool s_eq(const char *a, const char *b)
+{
+    size_t i = 0;
+    while (a[i] != '\0' && b[i] != '\0') {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i++;
+    }
+    return a[i] == b[i];
+}
+
+static void put_dec(uint64_t val)
+{
+    char buf[21];
+    int idx = 20;
+    buf[idx] = '\0';
+    if (val == 0) {
+        serial_putc('0');
+        return;
+    }
+    while (val > 0 && idx > 0) {
+        buf[--idx] = (char)('0' + (val % 10ULL));
+        val /= 10ULL;
+    }
+    serial_puts(&buf[idx]);
+}
+
+static void cmd_help(void)
+{
+    serial_puts(
+        "MinKernel kshell commands:\n"
+        "  help                 Show available commands\n"
+        "  uname                Show kernel architecture, timer rate, and uptime\n"
+        "  mem                  Show PMM frame usage and kernel heap statistics\n"
+        "  ps                   List active kernel threads and scheduler switches\n"
+        "  ls [path]            List VFS directory contents (default: /)\n"
+        "  cat <path>           Display contents of a VFS file\n"
+        "  mkdir <path>         Create a VFS directory\n"
+        "  touch <path>         Create an empty VFS file\n"
+        "  write <path> <text>  Overwrite/write text to a VFS file\n"
+        "  ring3                Execute a CPL=3 user-mode program via syscall/sysret\n"
+        "  exec <path>          Load and run an ELF64 binary from VFS in Ring 3\n"
+        "  quit                 Exit QEMU immediately via isa-debug-exit (0xF4)\n"
+        "  halt                 Disable interrupts and halt CPU\n"
+    );
+}
+
+static void cmd_uname(void)
+{
+    uint64_t ticks = lapic_timer_ticks();
+    uint32_t hz = lapic_timer_frequency();
+    uint64_t uptime_ms = (hz > 0) ? ((ticks * 1000ULL) / hz) : 0ULL;
+
+    serial_puts("MinKernel x86_64 (Long Mode, 4-level W^X paging, LAPIC ");
+    put_dec(hz);
+    serial_puts(" Hz, uptime ");
+    put_dec(uptime_ms);
+    serial_puts(" ms / ");
+    put_dec(ticks);
+    serial_puts(" ticks)\n");
+}
+
+static void cmd_mem(void)
+{
+    uint64_t free_f = pmm_free_frame_count();
+    uint64_t total_f = pmm_total_frame_count();
+    serial_puts("PMM : ");
+    put_dec(free_f);
+    serial_puts("/");
+    put_dec(total_f);
+    serial_puts(" frames free (");
+    put_dec((free_f * 4ULL) / 1024ULL);
+    serial_puts(" MiB free)\n");
+
+    serial_puts("Heap: ");
+    put_dec(heap_free_bytes());
+    serial_puts("/");
+    put_dec(heap_mapped_bytes());
+    serial_puts(" bytes free\n");
+}
+
+static void cmd_ps(void)
+{
+    uint64_t tids[16];
+    kthread_state_t states[16];
+    size_t count = sched_snapshot(tids, states, 16);
+
+    serial_puts("TID   STATE     (total context switches: ");
+    put_dec(sched_context_switches());
+    serial_puts(")\n");
+
+    for (size_t i = 0; i < count; ++i) {
+        put_dec(tids[i]);
+        serial_puts("     ");
+        if (states[i] == KTHREAD_RUNNING) {
+            serial_puts("RUNNING\n");
+        } else if (states[i] == KTHREAD_READY) {
+            serial_puts("READY\n");
+        } else {
+            serial_puts("DEAD\n");
+        }
+    }
+}
+
+static void cmd_ls(const char *arg)
+{
+    const char *path = (arg != NULL && arg[0] != '\0') ? arg : "/";
+    vfs_node_t *dir = vfs_lookup(path);
+    if (dir == NULL) {
+        serial_puts("ls: not found: ");
+        serial_puts(path);
+        serial_puts("\n");
+        return;
+    }
+    if (dir->type != VFS_DIRECTORY) {
+        serial_puts(dir->name);
+        serial_puts(" (");
+        put_dec(dir->size);
+        serial_puts(" B)\n");
+        return;
+    }
+
+    vfs_node_t *child = dir->children;
+    if (child == NULL) {
+        serial_puts("(empty)\n");
+        return;
+    }
+    while (child != NULL) {
+        serial_puts(child->type == VFS_DIRECTORY ? "[DIR]  " : "[FILE] ");
+        serial_puts(child->name);
+        if (child->type == VFS_FILE) {
+            serial_puts(" (");
+            put_dec(child->size);
+            serial_puts(" B)");
+        }
+        serial_puts("\n");
+        child = child->next_sibling;
+    }
+}
+
+static void cmd_cat(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        serial_puts("usage: cat <path>\n");
+        return;
+    }
+    vfs_node_t *file = vfs_lookup(path);
+    if (file == NULL) {
+        serial_puts("cat: not found: ");
+        serial_puts(path);
+        serial_puts("\n");
+        return;
+    }
+    if (file->type != VFS_FILE) {
+        serial_puts("cat: is a directory\n");
+        return;
+    }
+
+    char buf[128];
+    size_t offset = 0;
+    while (offset < file->size) {
+        size_t n = vfs_read(file, offset, buf, sizeof(buf) - 1);
+        if (n == 0) {
+            break;
+        }
+        buf[n] = '\0';
+        serial_puts(buf);
+        offset += n;
+    }
+    if (file->size == 0 || (file->data != NULL && file->data[file->size - 1] != '\n')) {
+        serial_puts("\n");
+    }
+}
+
+static void execute_line(char *line)
+{
+    while (*line == ' ' || *line == '\t') {
+        line++;
+    }
+    if (*line == '\0') {
+        return;
+    }
+
+    char *arg1 = line;
+    while (*arg1 != '\0' && *arg1 != ' ' && *arg1 != '\t') {
+        arg1++;
+    }
+    if (*arg1 != '\0') {
+        *arg1++ = '\0';
+        while (*arg1 == ' ' || *arg1 == '\t') {
+            arg1++;
+        }
+    }
+
+    if (s_eq(line, "help")) {
+        cmd_help();
+    } else if (s_eq(line, "uname")) {
+        cmd_uname();
+    } else if (s_eq(line, "mem")) {
+        cmd_mem();
+    } else if (s_eq(line, "ps")) {
+        cmd_ps();
+    } else if (s_eq(line, "ls")) {
+        cmd_ls(arg1);
+    } else if (s_eq(line, "cat")) {
+        cmd_cat(arg1);
+    } else if (s_eq(line, "mkdir")) {
+        if (*arg1 == '\0') {
+            serial_puts("usage: mkdir <path>\n");
+        } else if (vfs_mkdir(arg1) == NULL) {
+            serial_puts("mkdir: failed for ");
+            serial_puts(arg1);
+            serial_puts("\n");
+        }
+    } else if (s_eq(line, "touch")) {
+        if (*arg1 == '\0') {
+            serial_puts("usage: touch <path>\n");
+        } else if (vfs_create(arg1) == NULL) {
+            serial_puts("touch: failed for ");
+            serial_puts(arg1);
+            serial_puts("\n");
+        }
+    } else if (s_eq(line, "write")) {
+        if (*arg1 == '\0') {
+            serial_puts("usage: write <path> <text>\n");
+            return;
+        }
+        char *text = arg1;
+        while (*text != '\0' && *text != ' ' && *text != '\t') {
+            text++;
+        }
+        if (*text != '\0') {
+            *text++ = '\0';
+            while (*text == ' ' || *text == '\t') {
+                text++;
+            }
+        }
+        vfs_node_t *file = vfs_lookup(arg1);
+        if (file == NULL) {
+            file = vfs_create(arg1);
+        }
+        if (file == NULL || file->type != VFS_FILE) {
+            serial_puts("write: cannot open ");
+            serial_puts(arg1);
+            serial_puts("\n");
+            return;
+        }
+        file->size = 0;
+        size_t len = s_len(text);
+        if (len > 0) {
+            vfs_write(file, 0, text, len);
+        }
+        vfs_write(file, len, "\n", 1);
+    } else if (s_eq(line, "exec")) {
+        if (*arg1 == '\0') {
+            serial_puts("usage: exec <path>\n");
+        } else {
+            uint64_t code = 0;
+            if (elf64_exec_path(arg1, &code)) {
+                serial_puts("[ELF64] Process exited with status ");
+                put_dec(code);
+                serial_puts(".\n");
+            } else {
+                serial_puts("[ELF64] Failed to execute ");
+                serial_puts(arg1);
+                serial_puts("\n");
+            }
+        }
+    } else if (s_eq(line, "quit")) {
+        serial_puts("[MinKernel] Exiting QEMU...\n");
+        __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "ring3")) {
+        if (usermode_run_demo()) {
+            serial_puts("[Ring3] User program exited cleanly with status 42.\n");
+        } else {
+            serial_puts("[Ring3] ERROR: User program failed.\n");
+        }
+    } else if (s_eq(line, "halt")) {
+        serial_puts("[MinKernel] Halting on shell request.\n");
+        for (;;) {
+            __asm__ volatile ("cli; hlt");
+        }
+    } else {
+        serial_puts("Unknown command: ");
+        serial_puts(line);
+        serial_puts(" (type 'help')\n");
+    }
+}
+
+void kshell_run(void)
+{
+    char line[KSHELL_LINE_MAX];
+    size_t len = 0;
+
+    serial_puts("\n[MinKernel] Interactive shell ready. Type 'help' for commands.\n");
+    serial_puts("minkernel> ");
+
+    for (;;) {
+        char ch = 0;
+        if (!serial_try_getc(&ch)) {
+            sched_yield();
+            continue;
+        }
+
+        if (ch == 0x04) {
+            serial_puts("quit\n[MinKernel] Exiting QEMU...\n");
+            __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+        }
+        if (ch == 0x03) {
+            serial_puts("^C\nminkernel> ");
+            len = 0;
+            continue;
+        }
+        if (ch == '\r' || ch == '\n') {
+            serial_puts("\n");
+            line[len] = '\0';
+            execute_line(line);
+            len = 0;
+            serial_puts("minkernel> ");
+        } else if (ch == '\b' || ch == 0x7F) {
+            if (len > 0) {
+                len--;
+                serial_puts("\b \b");
+            }
+        } else if (ch >= 0x20 && ch <= 0x7E) {
+            if (len + 1 < KSHELL_LINE_MAX) {
+                line[len++] = ch;
+                serial_putc(ch);
+            }
+        }
+    }
+}

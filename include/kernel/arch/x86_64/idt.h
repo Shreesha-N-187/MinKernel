@@ -89,6 +89,8 @@ _Static_assert(offsetof(struct idt_entry, offset_high) == 8,
 _Static_assert(offsetof(struct idt_entry, reserved) == 12,
                "Incorrect IDT reserved layout");
 
+void idt_load(void);
+
 bool idt_set_gate(
     struct idt_entry *entry,
     uintptr_t handler,

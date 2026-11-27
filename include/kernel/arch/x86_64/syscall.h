@@ -1,0 +1,24 @@
+#ifndef MIN_KERNEL_ARCH_X86_64_SYSCALL_H
+#define MIN_KERNEL_ARCH_X86_64_SYSCALL_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define SYS_WRITE   1ULL
+#define SYS_GETTID  2ULL
+#define SYS_YIELD   3ULL
+#define SYS_EXIT    4ULL
+#define SYS_SYSINFO 5ULL
+
+typedef struct {
+    uint64_t ticks;
+    uint64_t free_frames;
+    uint64_t total_frames;
+    uint64_t ctx_switches;
+} k_sysinfo_t;
+
+void syscall_init(void);
+bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out);
+bool usermode_run_demo(void);
+
+#endif
