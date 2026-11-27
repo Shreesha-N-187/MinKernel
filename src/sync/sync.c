@@ -1,5 +1,6 @@
 #include <kernel/sched/sched.h>
 #include <kernel/sync/sync.h>
+#include <stddef.h>
 
 static inline uint64_t read_rflags_and_cli(void)
 {
@@ -82,7 +83,46 @@ void mutex_unlock(mutex_t *mtx)
     }
 
     spinlock_acquire(&mtx->guard);
-    mtx->locked = false;
-    mtx->owner_tid = 0;
+    if (mtx->locked && mtx->owner_tid == sched_current_tid()) {
+        mtx->locked = false;
+        mtx->owner_tid = 0;
+    }
     spinlock_release(&mtx->guard);
+}
+
+void sem_init(semaphore_t *sem, int32_t initial_count)
+{
+    if (sem != NULL) {
+        spinlock_init(&sem->guard);
+        sem->count = (initial_count >= 0) ? initial_count : 0;
+    }
+}
+
+void sem_wait(semaphore_t *sem)
+{
+    if (sem == NULL) {
+        return;
+    }
+
+    for (;;) {
+        spinlock_acquire(&sem->guard);
+        if (sem->count > 0) {
+            sem->count--;
+            spinlock_release(&sem->guard);
+            return;
+        }
+        spinlock_release(&sem->guard);
+        sched_yield();
+    }
+}
+
+void sem_post(semaphore_t *sem)
+{
+    if (sem == NULL) {
+        return;
+    }
+
+    spinlock_acquire(&sem->guard);
+    sem->count++;
+    spinlock_release(&sem->guard);
 }

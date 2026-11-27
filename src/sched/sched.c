@@ -7,6 +7,7 @@ extern void kthread_context_switch(uint64_t *old_rsp, uint64_t new_rsp);
 extern void kthread_trampoline(void);
 
 static kthread_t *current_thread = NULL;
+static kthread_t *idle_thread = NULL;
 static uint64_t next_tid = 1;
 static volatile uint64_t switch_count = 0;
 static bool sched_active = false;
@@ -22,6 +23,15 @@ static inline void irq_restore(uint64_t rflags)
 {
     if ((rflags & (1ULL << 9)) != 0) {
         __asm__ volatile ("sti" : : : "memory");
+    }
+}
+
+static void kthread_idle_entry(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        __asm__ volatile ("sti; hlt" : : : "memory");
+        sched_yield();
     }
 }
 
@@ -43,33 +53,8 @@ void kthread_entry_wrapper(kthread_entry_t entry, void *arg)
     }
 }
 
-bool sched_init(void)
+static kthread_t *kthread_alloc_internal(kthread_entry_t entry, void *arg, bool is_idle)
 {
-    kthread_t *boot = (kthread_t *)kzalloc(sizeof(kthread_t));
-    if (boot == NULL) {
-        return false;
-    }
-
-    boot->tid = 0;
-    boot->state = KTHREAD_RUNNING;
-    boot->rsp = 0;
-    boot->stack_base = NULL;
-    boot->stack_size = 0;
-    boot->next = boot;
-
-    current_thread = boot;
-    next_tid = 1;
-    switch_count = 0;
-    sched_active = true;
-    return true;
-}
-
-kthread_t *kthread_create(kthread_entry_t entry, void *arg)
-{
-    if (!sched_active || entry == NULL) {
-        return NULL;
-    }
-
     kthread_t *thread = (kthread_t *)kzalloc(sizeof(kthread_t));
     if (thread == NULL) {
         return NULL;
@@ -93,17 +78,56 @@ kthread_t *kthread_create(kthread_entry_t entry, void *arg)
     *(--sp) = 0;                                       /* R14 */
     *(--sp) = 0;                                       /* R15 */
 
-    uint64_t flags = irq_save_disable();
-
     thread->tid = next_tid++;
     thread->state = KTHREAD_READY;
+    thread->is_idle = is_idle;
     thread->rsp = (uint64_t)(uintptr_t)sp;
     thread->stack_base = stack;
     thread->stack_size = KTHREAD_STACK_SIZE;
 
     thread->next = current_thread->next;
     current_thread->next = thread;
+    return thread;
+}
 
+bool sched_init(void)
+{
+    kthread_t *boot = (kthread_t *)kzalloc(sizeof(kthread_t));
+    if (boot == NULL) {
+        return false;
+    }
+
+    boot->tid = 0;
+    boot->state = KTHREAD_RUNNING;
+    boot->is_idle = false;
+    boot->rsp = 0;
+    boot->stack_base = NULL;
+    boot->stack_size = 0;
+    boot->next = boot;
+
+    current_thread = boot;
+    next_tid = 1;
+    switch_count = 0;
+
+    idle_thread = kthread_alloc_internal(kthread_idle_entry, NULL, true);
+    if (idle_thread == NULL) {
+        kfree(boot);
+        current_thread = NULL;
+        return false;
+    }
+
+    sched_active = true;
+    return true;
+}
+
+kthread_t *kthread_create(kthread_entry_t entry, void *arg)
+{
+    if (!sched_active || entry == NULL) {
+        return NULL;
+    }
+
+    uint64_t flags = irq_save_disable();
+    kthread_t *thread = kthread_alloc_internal(entry, arg, false);
     irq_restore(flags);
     return thread;
 }
@@ -116,23 +140,37 @@ static void schedule_locked(void)
 
     kthread_t *prev = current_thread;
     kthread_t *candidate = prev->next;
+    kthread_t *chosen = NULL;
 
-    while (candidate != prev && candidate->state == KTHREAD_DEAD) {
+    /* 1. Prefer any runnable non-idle thread in round-robin order */
+    while (candidate != prev) {
+        if (!candidate->is_idle && candidate->state == KTHREAD_READY) {
+            chosen = candidate;
+            break;
+        }
         candidate = candidate->next;
     }
 
-    if (candidate == prev || candidate->state != KTHREAD_READY) {
-        return;
+    /* 2. If none found and prev is no longer runnable, fall back to idle thread */
+    if (chosen == NULL) {
+        if (!prev->is_idle && prev->state == KTHREAD_RUNNING) {
+            return;
+        }
+        if (idle_thread != NULL && prev != idle_thread && idle_thread->state == KTHREAD_READY) {
+            chosen = idle_thread;
+        } else {
+            return;
+        }
     }
 
     if (prev->state == KTHREAD_RUNNING) {
         prev->state = KTHREAD_READY;
     }
-    candidate->state = KTHREAD_RUNNING;
-    current_thread = candidate;
+    chosen->state = KTHREAD_RUNNING;
+    current_thread = chosen;
     switch_count++;
 
-    kthread_context_switch(&prev->rsp, candidate->rsp);
+    kthread_context_switch(&prev->rsp, chosen->rsp);
 }
 
 void sched_yield(void)
@@ -152,7 +190,7 @@ void sched_on_tick(void)
 
 void kthread_join(kthread_t *thread)
 {
-    if (!sched_active || thread == NULL || thread == current_thread) {
+    if (!sched_active || thread == NULL || thread == current_thread || thread->is_idle) {
         return;
     }
 
@@ -196,7 +234,7 @@ size_t sched_reap(void)
 
     while (curr != current_thread) {
         kthread_t *next = curr->next;
-        if (curr->state == KTHREAD_DEAD) {
+        if (!curr->is_idle && curr->state == KTHREAD_DEAD) {
             prev->next = next;
             void *stack = curr->stack_base;
             kthread_t *dead_tcb = curr;
@@ -222,6 +260,11 @@ size_t sched_reap(void)
 uint64_t sched_current_tid(void)
 {
     return (current_thread != NULL) ? current_thread->tid : 0;
+}
+
+uint64_t sched_idle_tid(void)
+{
+    return (idle_thread != NULL) ? idle_thread->tid : 0;
 }
 
 uint64_t sched_context_switches(void)

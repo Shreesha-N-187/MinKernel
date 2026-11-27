@@ -8,6 +8,7 @@
 #include <kernel/mm/vmm.h>
 #include <kernel/sched/sched.h>
 #include <kernel/shell/kshell.h>
+#include <kernel/sync/sync.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -60,6 +61,7 @@ static void cmd_help(void)
         "  mem                  Show PMM frame usage and kernel heap statistics\n"
         "  mmtest               Verify PMM alignment, VMM map/translate, and heap coalescing\n"
         "  ps                   List active kernel threads and scheduler switches\n"
+        "  schedtest            Verify multi-thread mutex, semaphore, and preemption safety\n"
         "  ls [path]            List VFS directory contents (default: /)\n"
         "  cat <path>           Display contents of a VFS file\n"
         "  mkdir <path>         Create a VFS directory\n"
@@ -165,11 +167,77 @@ static void cmd_mmtest(void)
     }
 }
 
+typedef struct {
+    mutex_t mtx;
+    semaphore_t sem;
+    volatile uint64_t shared_counter;
+} sched_stress_ctx_t;
+
+static void sched_stress_worker(void *arg)
+{
+    sched_stress_ctx_t *ctx = (sched_stress_ctx_t *)arg;
+    for (uint32_t i = 0; i < 1000; ++i) {
+        mutex_lock(&ctx->mtx);
+        uint64_t tmp = ctx->shared_counter;
+        if ((i & 0x1FU) == 0U) {
+            sched_yield();
+        }
+        ctx->shared_counter = tmp + 1ULL;
+        mutex_unlock(&ctx->mtx);
+    }
+    sem_post(&ctx->sem);
+}
+
+static void cmd_schedtest(void)
+{
+    size_t heap_before = heap_free_bytes();
+    uint64_t switches_before = sched_context_switches();
+
+    sched_stress_ctx_t ctx;
+    mutex_init(&ctx.mtx);
+    sem_init(&ctx.sem, 0);
+    ctx.shared_counter = 0;
+
+    kthread_t *workers[4];
+    for (size_t i = 0; i < 4; ++i) {
+        workers[i] = kthread_create(sched_stress_worker, &ctx);
+        if (workers[i] == NULL) {
+            serial_puts("[schedtest] FAIL: kthread_create returned NULL\n");
+            return;
+        }
+    }
+
+    for (size_t i = 0; i < 4; ++i) {
+        sem_wait(&ctx.sem);
+    }
+    for (size_t i = 0; i < 4; ++i) {
+        kthread_join(workers[i]);
+    }
+
+    uint64_t switches_delta = sched_context_switches() - switches_before;
+    size_t heap_after = heap_free_bytes();
+
+    if (ctx.shared_counter == 4000ULL && switches_delta > 0 && heap_after >= heap_before) {
+        serial_puts("[schedtest] PASS: 4 threads x 1000 iterations = 4000 (");
+        put_dec(switches_delta);
+        serial_puts(" switches, 0 leaked heap bytes).\n");
+    } else {
+        serial_puts("[schedtest] FAIL: counter=");
+        put_dec(ctx.shared_counter);
+        serial_puts(" switches=");
+        put_dec(switches_delta);
+        serial_puts(" leaked=");
+        put_dec((heap_before > heap_after) ? (heap_before - heap_after) : 0);
+        serial_puts("\n");
+    }
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
     kthread_state_t states[16];
     size_t count = sched_snapshot(tids, states, 16);
+    uint64_t idle_id = sched_idle_tid();
 
     serial_puts("TID   STATE     (total context switches: ");
     put_dec(sched_context_switches());
@@ -179,12 +247,18 @@ static void cmd_ps(void)
         put_dec(tids[i]);
         serial_puts("     ");
         if (states[i] == KTHREAD_RUNNING) {
-            serial_puts("RUNNING\n");
+            serial_puts("RUNNING");
         } else if (states[i] == KTHREAD_READY) {
-            serial_puts("READY\n");
+            serial_puts("READY");
+        } else if (states[i] == KTHREAD_BLOCKED) {
+            serial_puts("BLOCKED");
         } else {
-            serial_puts("DEAD\n");
+            serial_puts("DEAD");
         }
+        if (tids[i] == idle_id) {
+            serial_puts("  [IDLE]");
+        }
+        serial_puts("\n");
     }
 }
 
@@ -288,6 +362,8 @@ static void execute_line(char *line)
         cmd_mmtest();
     } else if (s_eq(line, "ps")) {
         cmd_ps();
+    } else if (s_eq(line, "schedtest")) {
+        cmd_schedtest();
     } else if (s_eq(line, "ls")) {
         cmd_ls(arg1);
     } else if (s_eq(line, "cat")) {
