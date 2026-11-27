@@ -113,6 +113,16 @@ static void cmd_mem(void)
 
 static void cmd_mmtest(void)
 {
+    uintptr_t pml4 = vmm_kernel_pml4();
+    uintptr_t test_va = 0x0000000070000000ULL;
+    uintptr_t probe = pmm_alloc_frame();
+    if (probe != 0 && (probe & 0xFFFULL) == 0) {
+        if (vmm_map_page(pml4, test_va, probe, VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
+            vmm_unmap_page(pml4, test_va);
+        }
+        pmm_free_frame(probe);
+    }
+
     uint64_t base_free = pmm_free_frame_count();
     uintptr_t frames[4] = {0};
 
@@ -124,8 +134,6 @@ static void cmd_mmtest(void)
         }
     }
 
-    uintptr_t pml4 = vmm_kernel_pml4();
-    uintptr_t test_va = 0x0000000070000000ULL;
     if (!vmm_map_page(pml4, test_va, frames[0], VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
         serial_puts("[mmtest] FAIL: vmm_map_page failed\n");
         return;
