@@ -215,6 +215,60 @@ vfs_node_t *vfs_create(const char *path)
     return res;
 }
 
+bool vfs_remove(const char *path)
+{
+    if (root_node == NULL || path == NULL || path[0] != '/') {
+        return false;
+    }
+
+    mutex_lock(&vfs_mutex);
+
+    vfs_node_t *target = lookup_locked(path);
+    if (target == NULL || target == root_node) {
+        mutex_unlock(&vfs_mutex);
+        return false;
+    }
+    if (target->type == VFS_DIRECTORY && target->children != NULL) {
+        mutex_unlock(&vfs_mutex);
+        return false;
+    }
+
+    vfs_node_t *parent = target->parent;
+    if (parent == NULL) {
+        mutex_unlock(&vfs_mutex);
+        return false;
+    }
+
+    vfs_node_t *prev = NULL;
+    vfs_node_t *curr = parent->children;
+    while (curr != NULL) {
+        if (curr == target) {
+            if (prev == NULL) {
+                parent->children = curr->next_sibling;
+            } else {
+                prev->next_sibling = curr->next_sibling;
+            }
+            break;
+        }
+        prev = curr;
+        curr = curr->next_sibling;
+    }
+
+    if (curr == NULL) {
+        mutex_unlock(&vfs_mutex);
+        return false;
+    }
+
+    if (target->data != NULL) {
+        kfree(target->data);
+        target->data = NULL;
+    }
+    kfree(target);
+
+    mutex_unlock(&vfs_mutex);
+    return true;
+}
+
 size_t vfs_write(vfs_node_t *node, size_t offset, const void *buf, size_t len)
 {
     if (node == NULL || node->type != VFS_FILE || buf == NULL || len == 0) {
@@ -222,6 +276,11 @@ size_t vfs_write(vfs_node_t *node, size_t offset, const void *buf, size_t len)
     }
 
     mutex_lock(&vfs_mutex);
+
+    if (len > ((size_t)-1) - offset) {
+        mutex_unlock(&vfs_mutex);
+        return 0;
+    }
 
     size_t end_pos = offset + len;
     if (end_pos > node->capacity) {

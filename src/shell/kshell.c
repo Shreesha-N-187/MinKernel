@@ -67,6 +67,7 @@ static void cmd_help(void)
         "  mkdir <path>         Create a VFS directory\n"
         "  touch <path>         Create an empty VFS file\n"
         "  write <path> <text>  Overwrite/write text to a VFS file\n"
+        "  rm <path>            Remove a VFS file or empty directory\n"
         "  ring3                Execute a CPL=3 user-mode program via syscall/sysret\n"
         "  baduser              Verify CPL=3 fault isolation without halting kernel\n"
         "  exec <path>          Load and run an ELF64 binary from VFS in Ring 3\n"
@@ -475,6 +476,14 @@ static void execute_line(char *line)
             serial_puts("usage: touch <path>\n");
         } else if (vfs_create(arg1) == NULL) {
             serial_puts("touch: failed for ");
+            serial_puts(arg1);
+            serial_puts("\n");
+        }
+    } else if (s_eq(line, "rm")) {
+        if (*arg1 == '\0') {
+            serial_puts("usage: rm <path>\n");
+        } else if (!vfs_remove(arg1)) {
+            serial_puts("rm: failed for ");
             serial_puts(arg1);
             serial_puts("\n");
         }
