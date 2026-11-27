@@ -68,6 +68,7 @@ static void cmd_help(void)
         "  touch <path>         Create an empty VFS file\n"
         "  write <path> <text>  Overwrite/write text to a VFS file\n"
         "  ring3                Execute a CPL=3 user-mode program via syscall/sysret\n"
+        "  baduser              Verify CPL=3 fault isolation without halting kernel\n"
         "  exec <path>          Load and run an ELF64 binary from VFS in Ring 3\n"
         "  fault                Trigger a controlled #PF to test CR2 fault diagnostics\n"
         "  quit                 Exit QEMU immediately via isa-debug-exit (0xF4)\n"
@@ -234,6 +235,93 @@ static void cmd_schedtest(void)
         put_dec(switches_delta);
         serial_puts(" leaked=");
         put_dec((heap_before > heap_after) ? (heap_before - heap_after) : 0);
+        serial_puts("\n");
+    }
+}
+
+__attribute__((naked))
+static void bad_ring3_payload(void)
+{
+    __asm__ volatile (
+        "mov $0x00000000DEADBEE0, %rax\n\t"
+        "mov (%rax), %rax\n\t"
+        "mov $4, %rax\n\t"
+        "mov $0, %rdi\n\t"
+        "syscall\n\t"
+    );
+}
+
+static void bad_ring3_payload_end(void) {}
+
+static void cmd_baduser(void)
+{
+    uintptr_t pml4 = vmm_kernel_pml4();
+    uintptr_t code_va = 0x0000000000400000ULL;
+    uintptr_t stack_va = 0x0000000000800000ULL;
+    uintptr_t code_phys = pmm_alloc_frame();
+    uintptr_t stack_phys = pmm_alloc_frame();
+
+    if (code_phys == 0 || stack_phys == 0) {
+        if (code_phys != 0) {
+            pmm_free_frame(code_phys);
+        }
+        if (stack_phys != 0) {
+            pmm_free_frame(stack_phys);
+        }
+        serial_puts("[baduser] FAIL: out of physical frames.\n");
+        return;
+    }
+
+    if (!vmm_map_page(pml4, code_va, code_phys, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, stack_va, stack_phys,
+                      VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, stack_va);
+        pmm_free_frame(code_phys);
+        pmm_free_frame(stack_phys);
+        serial_puts("[baduser] FAIL: page mapping failed.\n");
+        return;
+    }
+
+    uint8_t *dst = (uint8_t *)(uintptr_t)code_va;
+    const uint8_t *code_src = (const uint8_t *)(uintptr_t)bad_ring3_payload;
+    size_t len = (size_t)((uintptr_t)bad_ring3_payload_end - (uintptr_t)bad_ring3_payload);
+    if (len > 512) {
+        len = 512;
+    }
+    for (size_t i = 0; i < 4096; ++i) {
+        dst[i] = 0x90;
+    }
+    for (size_t i = 0; i < len; ++i) {
+        dst[i] = code_src[i];
+    }
+
+    vmm_unmap_page(pml4, code_va);
+    if (!vmm_map_page(pml4, code_va, code_phys, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4, stack_va);
+        pmm_free_frame(code_phys);
+        pmm_free_frame(stack_phys);
+        serial_puts("[baduser] FAIL: remap RX failed.\n");
+        return;
+    }
+
+    uint64_t exit_code = 0;
+    bool recovered = usermode_exec_entry(code_va, stack_va + 4096ULL - 16ULL, &exit_code);
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, stack_va);
+    pmm_free_frame(code_phys);
+    pmm_free_frame(stack_phys);
+
+    if (recovered && exit_code == (128ULL + 14ULL)) {
+        serial_puts("[baduser] PASS: CPL=3 #PF isolated (exit=");
+        put_dec(exit_code);
+        serial_puts(") and shell survived.\n");
+    } else {
+        serial_puts("[baduser] FAIL: recovered=");
+        serial_puts(recovered ? "yes" : "no");
+        serial_puts(" exit=");
+        put_dec(exit_code);
         serial_puts("\n");
     }
 }
@@ -444,6 +532,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "baduser")) {
+        cmd_baduser();
     } else if (s_eq(line, "ring3")) {
         if (usermode_run_demo()) {
             serial_puts("[Ring3] User program exited cleanly with status 42.\n");
