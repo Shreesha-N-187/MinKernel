@@ -384,6 +384,10 @@ bool vmm_mark_demand_page(uintptr_t pml4_phys, uintptr_t virt, uint64_t flags)
         return false;
     }
 
+    if ((pt[pt_idx] & VMM_PRESENT) != 0) {
+        return false;
+    }
+
     uint64_t stored_flags = (flags & (VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) | VMM_DEMAND;
     pt[pt_idx] = stored_flags;
     invlpg(virt);
@@ -415,6 +419,10 @@ bool vmm_mark_guard_page(uintptr_t pml4_phys, uintptr_t virt)
 
     uint64_t *pt = get_or_create_next_table(pd, pd_idx, true);
     if (pt == NULL) {
+        return false;
+    }
+
+    if ((pt[pt_idx] & VMM_PRESENT) != 0) {
         return false;
     }
 

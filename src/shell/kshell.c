@@ -600,10 +600,12 @@ static void cmd_fdtest(void)
     const char *sample = "MinKernel M1 FD OK\n";
     size_t sample_len = s_len(sample);
 
-    vfs_node_t *node = vfs_create(path);
-    if (node == NULL || vfs_write(node, 0, sample, sample_len) != sample_len) {
-        serial_puts("[fdtest] FAIL: could not seed test file in VFS.\n");
-        return;
+    /* Warm up VFS heap slots and ensure test path does not pre-exist */
+    vfs_remove(path);
+    vfs_node_t *warm = vfs_create(path);
+    if (warm != NULL) {
+        (void)vfs_write(warm, 0, sample, sample_len);
+        vfs_remove(path);
     }
 
     size_t free_before = pmm_free_frame_count();
@@ -617,7 +619,6 @@ static void cmd_fdtest(void)
         if (data_f) pmm_free_frame(data_f);
         if (stk_f)  pmm_free_frame(stk_f);
         if (pml4)   vmm_destroy_user_pml4(pml4);
-        vfs_remove(path);
         serial_puts("[fdtest] FAIL: frame allocation failed.\n");
         return;
     }
@@ -636,7 +637,6 @@ static void cmd_fdtest(void)
         pmm_free_frame(data_f);
         pmm_free_frame(stk_f);
         vmm_destroy_user_pml4(pml4);
-        vfs_remove(path);
         serial_puts("[fdtest] FAIL: mapping failed.\n");
         return;
     }
@@ -650,6 +650,9 @@ static void cmd_fdtest(void)
     for (size_t i = 0; path[i] != '\0' && i < 63; ++i) {
         udata[i] = path[i];
     }
+    for (size_t i = 0; i < sample_len && i < 63; ++i) {
+        udata[64 + i] = sample[i];
+    }
 
     uint8_t *ucode = (uint8_t *)(uintptr_t)code_va;
     for (size_t i = 0; i < 4096; ++i) {
@@ -657,40 +660,66 @@ static void cmd_fdtest(void)
     }
 
     /* Ring 3 stub:
-     * fd = open(0x600000, 0)
-     * n  = read(fd, 0x600080, 32)
-     * write(1, 0x600080, n)
-     * seek(fd, 0)
-     * rc = close(fd)
-     * exit(rc + 55)   -> 55 iff close() returned 0
+     * r12 = 0
+     * fd  = open(0x600000, O_CREAT)
+     * r12 += write(fd, 0x600040, 19)        -> +19 (19)
+     * r12 += seek(fd, 0)                    -> +0  (19)
+     * n   = read(fd, 0x600080, 32); r12+=n  -> +19 (38)
+     * write(1, 0x600080, n)                 -> print to serial
+     * r12 -= read((1ULL<<32)|fd, 0x6000c0,8)-> -(-1) (39) rejects 64-bit truncation
+     * r12 += close(fd)                      -> +0  (39)
+     * r12 -= read(fd, 0x6000c0, 8)          -> -(-1) (40) rejects closed FD
+     * exit(r12)                             -> 40 iff every check passed
      */
     const uint8_t stub[] = {
-        0x48, 0xc7, 0xc0, 0x06, 0x00, 0x00, 0x00,  /* mov rax, 6 (SYS_OPEN) */
-        0x48, 0xc7, 0xc7, 0x00, 0x00, 0x60, 0x00,  /* mov rdi, 0x600000 */
-        0x48, 0x31, 0xf6,                          /* xor rsi, rsi */
-        0x0f, 0x05,                                /* syscall */
-        0x48, 0x89, 0xc3,                          /* mov rbx, rax */
-        0x48, 0xc7, 0xc0, 0x07, 0x00, 0x00, 0x00,  /* mov rax, 7 (SYS_READ) */
-        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
-        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,  /* mov rsi, 0x600080 */
-        0x48, 0xc7, 0xc2, 0x20, 0x00, 0x00, 0x00,  /* mov rdx, 32 */
-        0x0f, 0x05,                                /* syscall */
-        0x48, 0x89, 0xc2,                          /* mov rdx, rax */
-        0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,  /* mov rax, 1 (SYS_WRITE) */
-        0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00,  /* mov rdi, 1 */
-        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,  /* mov rsi, 0x600080 */
-        0x0f, 0x05,                                /* syscall */
-        0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00,  /* mov rax, 9 (SYS_SEEK) */
-        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
-        0x48, 0x31, 0xf6,                          /* xor rsi, rsi */
-        0x0f, 0x05,                                /* syscall */
-        0x48, 0xc7, 0xc0, 0x08, 0x00, 0x00, 0x00,  /* mov rax, 8 (SYS_CLOSE) */
-        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
-        0x0f, 0x05,                                /* syscall */
-        0x48, 0x83, 0xc0, 0x37,                    /* add rax, 55 */
-        0x48, 0x89, 0xc7,                          /* mov rdi, rax */
-        0x48, 0xc7, 0xc0, 0x04, 0x00, 0x00, 0x00,  /* mov rax, 4 (SYS_EXIT) */
-        0x0f, 0x05                                 /* syscall */
+        0x4d, 0x31, 0xe4,                                            /* xor r12, r12 */
+        0x48, 0xc7, 0xc0, 0x06, 0x00, 0x00, 0x00,                    /* mov rax, 6 (SYS_OPEN) */
+        0x48, 0xc7, 0xc7, 0x00, 0x00, 0x60, 0x00,                    /* mov rdi, 0x600000 */
+        0x48, 0xc7, 0xc6, 0x01, 0x00, 0x00, 0x00,                    /* mov rsi, 1 (O_CREAT) */
+        0x0f, 0x05,                                                  /* syscall */
+        0x48, 0x89, 0xc3,                                            /* mov rbx, rax */
+        0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,                    /* mov rax, 1 (SYS_WRITE) */
+        0x48, 0x89, 0xdf,                                            /* mov rdi, rbx */
+        0x48, 0xc7, 0xc6, 0x40, 0x00, 0x60, 0x00,                    /* mov rsi, 0x600040 */
+        0x48, 0xc7, 0xc2, 0x13, 0x00, 0x00, 0x00,                    /* mov rdx, 19 */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x01, 0xc4,                                            /* add r12, rax */
+        0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00,                    /* mov rax, 9 (SYS_SEEK) */
+        0x48, 0x89, 0xdf,                                            /* mov rdi, rbx */
+        0x48, 0x31, 0xf6,                                            /* xor rsi, rsi */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x01, 0xc4,                                            /* add r12, rax */
+        0x48, 0xc7, 0xc0, 0x07, 0x00, 0x00, 0x00,                    /* mov rax, 7 (SYS_READ) */
+        0x48, 0x89, 0xdf,                                            /* mov rdi, rbx */
+        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,                    /* mov rsi, 0x600080 */
+        0x48, 0xc7, 0xc2, 0x20, 0x00, 0x00, 0x00,                    /* mov rdx, 32 */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x01, 0xc4,                                            /* add r12, rax */
+        0x48, 0x89, 0xc2,                                            /* mov rdx, rax */
+        0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,                    /* mov rax, 1 (SYS_WRITE) */
+        0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00,                    /* mov rdi, 1 */
+        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,                    /* mov rsi, 0x600080 */
+        0x0f, 0x05,                                                  /* syscall */
+        0x48, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,  /* movabs rdi, 0x100000000 */
+        0x48, 0x09, 0xdf,                                            /* or rdi, rbx */
+        0x48, 0xc7, 0xc0, 0x07, 0x00, 0x00, 0x00,                    /* mov rax, 7 (SYS_READ) */
+        0x48, 0xc7, 0xc6, 0xc0, 0x00, 0x60, 0x00,                    /* mov rsi, 0x6000c0 */
+        0x48, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00,                    /* mov rdx, 8 */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x29, 0xc4,                                            /* sub r12, rax */
+        0x48, 0xc7, 0xc0, 0x08, 0x00, 0x00, 0x00,                    /* mov rax, 8 (SYS_CLOSE) */
+        0x48, 0x89, 0xdf,                                            /* mov rdi, rbx */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x01, 0xc4,                                            /* add r12, rax */
+        0x48, 0xc7, 0xc0, 0x07, 0x00, 0x00, 0x00,                    /* mov rax, 7 (SYS_READ) */
+        0x48, 0x89, 0xdf,                                            /* mov rdi, rbx */
+        0x48, 0xc7, 0xc6, 0xc0, 0x00, 0x60, 0x00,                    /* mov rsi, 0x6000c0 */
+        0x48, 0xc7, 0xc2, 0x08, 0x00, 0x00, 0x00,                    /* mov rdx, 8 */
+        0x0f, 0x05,                                                  /* syscall */
+        0x49, 0x29, 0xc4,                                            /* sub r12, rax */
+        0x4c, 0x89, 0xe7,                                            /* mov rdi, r12 */
+        0x48, 0xc7, 0xc0, 0x04, 0x00, 0x00, 0x00,                    /* mov rax, 4 (SYS_EXIT) */
+        0x0f, 0x05                                                   /* syscall */
     };
     for (size_t i = 0; i < sizeof(stub); ++i) {
         ucode[i] = stub[i];
@@ -705,7 +734,6 @@ static void cmd_fdtest(void)
         pmm_free_frame(data_f);
         pmm_free_frame(stk_f);
         vmm_destroy_user_pml4(pml4);
-        vfs_remove(path);
         serial_puts("[fdtest] FAIL: remap failed.\n");
         return;
     }
@@ -731,26 +759,31 @@ static void cmd_fdtest(void)
     pmm_free_frame(data_f);
     pmm_free_frame(stk_f);
     vmm_destroy_user_pml4(pml4);
+
+    vfs_node_t *created = vfs_lookup(path);
+    bool vfs_ok = (created != NULL && created->size == sample_len);
     vfs_remove(path);
 
     size_t free_after = pmm_free_frame_count();
     size_t leaked = (free_before > free_after) ? (free_before - free_after) : 0;
     bool content_ok = s_eq(read_back, sample);
 
-    if (!ok || exit_code != 55ULL || !content_ok || leaked != 0) {
+    if (!ok || exit_code != 40ULL || !content_ok || !vfs_ok || leaked != 0) {
         serial_puts("[fdtest] FAIL: ok=");
         put_dec(ok ? 1ULL : 0ULL);
         serial_puts(" exit=");
         put_dec(exit_code);
         serial_puts(" content_ok=");
         put_dec(content_ok ? 1ULL : 0ULL);
+        serial_puts(" vfs_ok=");
+        put_dec(vfs_ok ? 1ULL : 0ULL);
         serial_puts(" leaked=");
         put_dec(leaked);
         serial_puts("\n");
         return;
     }
 
-    serial_puts("[fdtest] PASS: per-process FD table and SYS_OPEN/SYS_READ/SYS_SEEK/SYS_CLOSE verified (0 leaked frames).\n");
+    serial_puts("[fdtest] PASS: O_CREAT, SYS_WRITE(fd), SYS_SEEK, SYS_READ, SYS_CLOSE, and 64-bit/closed-FD checks verified (0 leaked frames).\n");
 }
 
 static void cmd_pgtest(void)
@@ -778,6 +811,8 @@ static void cmd_pgtest(void)
 
     if (!vmm_map_page(pml4_1, code_va, code_f1, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
         !vmm_map_page(pml4_1, stack_top_va, stk_f1, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        vmm_mark_demand_page(pml4_1, stack_top_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        vmm_mark_guard_page(pml4_1, stack_top_va) ||
         !vmm_mark_demand_page(pml4_1, data_demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
         !vmm_mark_demand_page(pml4_1, stack_demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
         !vmm_mark_guard_page(pml4_1, stack_guard_va)) {

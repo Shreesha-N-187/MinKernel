@@ -105,6 +105,21 @@ static bool copy_to_user_buf(uintptr_t uaddr, const uint8_t *src, size_t len)
     return true;
 }
 
+static bool copy_from_user_buf(uint8_t *dst, uintptr_t uaddr, size_t len)
+{
+    if (len == 0) {
+        return true;
+    }
+    if (!user_range_valid(uaddr, len, false)) {
+        return false;
+    }
+    const uint8_t *src = (const uint8_t *)uaddr;
+    for (size_t i = 0; i < len; ++i) {
+        dst[i] = src[i];
+    }
+    return true;
+}
+
 __attribute__((noreturn))
 static void unwind_to_kernel_caller(uint64_t exit_code)
 {
@@ -176,19 +191,49 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
 
     switch (num) {
         case SYS_WRITE: {
-            int fd = (int)arg1;
             const char *buf = (const char *)(uintptr_t)arg2;
             size_t len = (size_t)arg3;
-            if ((fd != 1 && fd != 2) || !user_range_valid((uintptr_t)buf, len, false)) {
+            if (arg1 == 1ULL || arg1 == 2ULL) {
+                if (!user_range_valid((uintptr_t)buf, len, false)) {
+                    return (uint64_t)-1;
+                }
+                for (size_t i = 0; i < len; ++i) {
+                    if (buf[i] == '\n') {
+                        serial_putc('\r');
+                    }
+                    serial_putc(buf[i]);
+                }
+                return len;
+            }
+            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
+                !proc_fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
-            for (size_t i = 0; i < len; ++i) {
-                if (buf[i] == '\n') {
-                    serial_putc('\r');
-                }
-                serial_putc(buf[i]);
+            if (len == 0) {
+                return 0;
             }
-            return len;
+            if (!user_range_valid((uintptr_t)buf, len, false)) {
+                return (uint64_t)-1;
+            }
+            size_t fd = (size_t)arg1;
+            size_t total_written = 0;
+            uint8_t ktmp[512];
+            while (total_written < len) {
+                size_t chunk = len - total_written;
+                if (chunk > sizeof(ktmp)) {
+                    chunk = sizeof(ktmp);
+                }
+                if (!copy_from_user_buf(ktmp, (uintptr_t)buf + total_written, chunk)) {
+                    return (uint64_t)-1;
+                }
+                size_t put = vfs_write(proc_fd_table[fd].node, proc_fd_table[fd].offset, ktmp, chunk);
+                proc_fd_table[fd].offset += put;
+                total_written += put;
+                if (put < chunk) {
+                    break;
+                }
+            }
+            return (uint64_t)total_written;
         }
 
         case SYS_GETTID:
@@ -227,12 +272,13 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         }
 
         case SYS_READ: {
-            int fd = (int)arg1;
-            uint64_t ubuf = arg2;
-            size_t len = (size_t)arg3;
-            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
+                !proc_fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
+            size_t fd = (size_t)arg1;
+            uint64_t ubuf = arg2;
+            size_t len = (size_t)arg3;
             if (len == 0) {
                 return 0;
             }
@@ -263,10 +309,11 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         }
 
         case SYS_CLOSE: {
-            int fd = (int)arg1;
-            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
+                !proc_fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
+            size_t fd = (size_t)arg1;
             proc_fd_table[fd].in_use = false;
             proc_fd_table[fd].node = NULL;
             proc_fd_table[fd].offset = 0;
@@ -274,11 +321,12 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         }
 
         case SYS_SEEK: {
-            int fd = (int)arg1;
-            size_t off = (size_t)arg2;
-            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
+                !proc_fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
+            size_t fd = (size_t)arg1;
+            size_t off = (size_t)arg2;
             proc_fd_table[fd].offset = off;
             return (uint64_t)off;
         }
