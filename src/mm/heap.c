@@ -20,6 +20,7 @@ _Static_assert(sizeof(HeapBlockHeader) % HEAP_ALIGN == 0,
 static HeapBlockHeader *heap_head = NULL;
 static uintptr_t heap_break = 0;
 static size_t total_mapped = 0;
+static size_t initial_mapped = 0;
 
 static inline uint64_t heap_irq_save(void)
 {
@@ -121,7 +122,11 @@ bool heap_init(size_t initial_pages)
     heap_head = NULL;
     heap_break = KERNEL_HEAP_START;
     total_mapped = 0;
+    initial_mapped = 0;
     bool ok = heap_expand_locked((initial_pages * PAGE_SIZE) - sizeof(HeapBlockHeader));
+    if (ok) {
+        initial_mapped = total_mapped;
+    }
     heap_irq_restore(flags);
     return ok;
 }
@@ -233,6 +238,33 @@ void kfree(void *ptr)
             block->next->prev = prev_block;
         }
         block->magic = 0;
+        block = prev_block;
+    }
+
+    /* Reclaim whole trailing pages back to PMM if this is the tail block */
+    if (block->next == NULL && block->is_free) {
+        uintptr_t pml4 = vmm_kernel_pml4();
+        uintptr_t min_keep_end = KERNEL_HEAP_START + initial_mapped;
+        uintptr_t min_block_end = (uintptr_t)align_up_size(
+            (size_t)((uintptr_t)block + sizeof(HeapBlockHeader) + HEAP_ALIGN),
+            PAGE_SIZE
+        );
+        uintptr_t new_break = (min_block_end > min_keep_end) ? min_block_end : min_keep_end;
+
+        if (pml4 != 0 && heap_break > new_break) {
+            size_t reclaim_bytes = (size_t)(heap_break - new_break);
+            size_t reclaim_pages = reclaim_bytes / PAGE_SIZE;
+            for (size_t i = 0; i < reclaim_pages; ++i) {
+                uintptr_t va = new_break + (i * PAGE_SIZE);
+                uintptr_t phys = vmm_unmap_page(pml4, va);
+                if (phys != 0) {
+                    pmm_free_frame(phys);
+                }
+            }
+            heap_break = new_break;
+            total_mapped -= reclaim_bytes;
+            block->size -= reclaim_bytes;
+        }
     }
 
     heap_irq_restore(flags);

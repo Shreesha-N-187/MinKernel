@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct process;
+
 typedef enum {
     KTHREAD_READY = 0,
     KTHREAD_RUNNING,
@@ -21,6 +23,8 @@ typedef struct kthread {
     bool joining;
     bool joined;
     uint64_t rsp;
+    uintptr_t saved_cr3;
+    struct process *proc;
     void *stack_base;
     size_t stack_size;
     struct kthread *next;
@@ -36,5 +40,7 @@ uint64_t sched_current_tid(void);
 uint64_t sched_idle_tid(void);
 uint64_t sched_context_switches(void);
 size_t sched_snapshot(uint64_t *tids, kthread_state_t *states, size_t max_entries);
+void kthread_set_process(kthread_t *thread, struct process *proc);
+struct process *kthread_current_process(void);
 
 #endif
