@@ -4,6 +4,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
 #include <kernel/proc/proc.h>
+#include <kernel/ipc/pipe.h>
 #include <kernel/sched/sched.h>
 
 extern uint64_t syscall_kernel_rsp;
@@ -32,8 +33,17 @@ void proc_fd_reset(process_t *proc)
         return;
     }
     for (int i = 0; i < PROC_MAX_FDS; ++i) {
+        if (proc->fds[i].in_use && proc->fds[i].pipe != NULL) {
+            if (proc->fds[i].kind == PROC_FD_PIPE_READ) {
+                pipe_release_read(proc->fds[i].pipe);
+            } else if (proc->fds[i].kind == PROC_FD_PIPE_WRITE) {
+                pipe_release_write(proc->fds[i].pipe);
+            }
+        }
         proc->fds[i].in_use = false;
+        proc->fds[i].kind = PROC_FD_NONE;
         proc->fds[i].node = NULL;
+        proc->fds[i].pipe = NULL;
         proc->fds[i].offset = 0;
     }
 }

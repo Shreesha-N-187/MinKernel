@@ -23,9 +23,20 @@ typedef enum {
     PROC_ZOMBIE
 } proc_state_t;
 
+struct pipe;
+
+typedef enum {
+    PROC_FD_NONE = 0,
+    PROC_FD_VFS,
+    PROC_FD_PIPE_READ,
+    PROC_FD_PIPE_WRITE
+} proc_fd_kind_t;
+
 typedef struct {
     bool in_use;
+    proc_fd_kind_t kind;
     vfs_node_t *node;
+    struct pipe *pipe;
     size_t offset;
 } proc_fd_entry_t;
 

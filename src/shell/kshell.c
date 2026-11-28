@@ -1,3 +1,4 @@
+#include <kernel/ipc/pipe.h>
 #include <kernel/arch/x86_64/lapic.h>
 #include <kernel/arch/x86_64/gdt.h>
 #include <kernel/arch/x86_64/syscall.h>
@@ -79,6 +80,7 @@ static void cmd_help(void)
         "  pgtest               Verify demand paging and stack guard page (M4)\n"
         "  m8test               Run full M0-M8 hardening and stress suite (M8)\n"
         "  proctest             Verify process spawn, wait, isolation, and frame cleanup (M9)\n"
+        "  pipetest             Verify UNIX pipes, Ring 3 SYS_PIPE, blocking I/O, and 0-leak (M10)\n"
     );
 }
 
@@ -1924,6 +1926,191 @@ static void cmd_proctest(void)
     }
 }
 
+extern const uint8_t m10_stub_pipe_start[];
+extern const uint8_t m10_stub_pipe_end[];
+
+__asm__(
+    ".section .rodata\n"
+    "m10_stub_pipe_start:\n"
+    "  sub $64, %rsp\n"
+    /* SYS_PIPE(rsp) -> pair[0]=rfd, pair[1]=wfd */
+    "  mov $13, %rax\n"
+    "  mov %rsp, %rdi\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jnz .Lm10_fail\n"
+    "  movslq (%rsp), %r12\n"
+    "  movslq 4(%rsp), %r13\n"
+    /* SYS_SEEK on pipe must fail (-1) */
+    "  mov $9, %rax\n"
+    "  mov %r12, %rdi\n"
+    "  xor %rsi, %rsi\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm10_fail\n"
+    /* SYS_WRITE 4 bytes (PIPE) to wfd */
+    "  movl $0x45504950, 8(%rsp)\n"
+    "  mov $1, %rax\n"
+    "  mov %r13, %rdi\n"
+    "  lea 8(%rsp), %rsi\n"
+    "  mov $4, %rdx\n"
+    "  syscall\n"
+    "  cmp $4, %rax\n"
+    "  jne .Lm10_fail\n"
+    /* SYS_READ 4 bytes from rfd */
+    "  mov $7, %rax\n"
+    "  mov %r12, %rdi\n"
+    "  lea 16(%rsp), %rsi\n"
+    "  mov $4, %rdx\n"
+    "  syscall\n"
+    "  cmp $4, %rax\n"
+    "  jne .Lm10_fail\n"
+    "  cmpl $0x45504950, 16(%rsp)\n"
+    "  jne .Lm10_fail\n"
+    /* Close wfd, then read rfd -> must return 0 (EOF) */
+    "  mov $8, %rax\n"
+    "  mov %r13, %rdi\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jnz .Lm10_fail\n"
+    "  mov $7, %rax\n"
+    "  mov %r12, %rdi\n"
+    "  lea 16(%rsp), %rsi\n"
+    "  mov $4, %rdx\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jnz .Lm10_fail\n"
+    /* Close rfd */
+    "  mov $8, %rax\n"
+    "  mov %r12, %rdi\n"
+    "  syscall\n"
+    "  test %rax, %rax\n"
+    "  jnz .Lm10_fail\n"
+    /* Exit 100 on success */
+    "  mov $4, %rax\n"
+    "  mov $100, %rdi\n"
+    "  syscall\n"
+    ".Lm10_fail:\n"
+    "  mov $4, %rax\n"
+    "  mov $1, %rdi\n"
+    "  syscall\n"
+    "m10_stub_pipe_end:\n"
+    ".previous\n"
+);
+
+static void pipe_producer_thread(void *arg)
+{
+    pipe_t *p = (pipe_t *)arg;
+    uint8_t chunk[256];
+    for (size_t off = 0; off < 8192; off += sizeof(chunk)) {
+        for (size_t i = 0; i < sizeof(chunk); ++i) {
+            chunk[i] = (uint8_t)(((off + i) * 31ULL + 7ULL) & 0xFFULL);
+        }
+        (void)pipe_write(p, chunk, sizeof(chunk));
+    }
+    pipe_release_write(p);
+}
+
+static void cmd_pipetest(void)
+{
+    serial_puts("[pipetest] Running M10 UNIX pipes & IPC verification...\n");
+    size_t free_before = pmm_free_frame_count();
+    size_t heap_mapped_before = heap_mapped_bytes();
+    size_t heap_free_before = heap_free_bytes();
+
+    /* 1. Multi-thread Producer-Consumer (8 KB > 4 KB buffer) */
+    bool pc_ok = true;
+    pipe_t *p = pipe_create();
+    if (p == NULL) {
+        pc_ok = false;
+    } else {
+        kthread_t *prod = kthread_create(pipe_producer_thread, p);
+        if (prod == NULL) {
+            pipe_release_read(p);
+            pipe_release_write(p);
+            pc_ok = false;
+        } else {
+            uint8_t buf[256];
+            size_t total = 0;
+            for (;;) {
+                int64_t got = pipe_read(p, buf, sizeof(buf));
+                if (got < 0) {
+                    pc_ok = false;
+                    break;
+                }
+                if (got == 0) {
+                    break;
+                }
+                for (int64_t i = 0; i < got; ++i) {
+                    uint8_t expected = (uint8_t)(((total + (size_t)i) * 31ULL + 7ULL) & 0xFFULL);
+                    if (buf[i] != expected) {
+                        pc_ok = false;
+                    }
+                }
+                total += (size_t)got;
+            }
+            if (total != 8192) {
+                pc_ok = false;
+            }
+            kthread_join(prod);
+            pipe_release_read(p);
+            sched_reap();
+        }
+    }
+    serial_puts("  M10/Prod-Cons (8KB blocking + EOF) : ");
+    serial_puts(pc_ok ? "PASS\n" : "FAIL\n");
+
+    /* 2. Broken pipe (write with 0 readers -> -1) */
+    bool epipe_ok = false;
+    pipe_t *bp = pipe_create();
+    if (bp != NULL) {
+        pipe_release_read(bp);
+        const char msg[2] = { 'h', 'i' };
+        epipe_ok = (pipe_write(bp, msg, 2) == -1);
+        pipe_release_write(bp);
+    }
+    serial_puts("  M10/BrokenPipe (EPIPE + auto-free) : ");
+    serial_puts(epipe_ok ? "PASS\n" : "FAIL\n");
+
+    /* 3. Ring 3 SYS_PIPE + ESPIPE + read/write/EOF */
+    uint64_t ec = 0;
+    bool r3_ok = m8_run_ring3_code(m10_stub_pipe_start,
+                                   (size_t)(m10_stub_pipe_end - m10_stub_pipe_start),
+                                   &ec) && (ec == 100ULL);
+    serial_puts("  M10/Ring3     (SYS_PIPE + ESPIPE)  : ");
+    serial_puts(r3_ok ? "PASS\n" : "FAIL\n");
+
+    size_t free_after = pmm_free_frame_count();
+    size_t heap_mapped_after = heap_mapped_bytes();
+    size_t heap_free_after = heap_free_bytes();
+    int64_t heap_delta_frames =
+        ((int64_t)heap_mapped_after - (int64_t)heap_mapped_before) / (int64_t)PAGE_SIZE;
+    size_t heap_used_before = heap_mapped_before - heap_free_before;
+    size_t heap_used_after  = heap_mapped_after - heap_free_after;
+
+    serial_puts("  Heap bytes   : used=");
+    put_dec(heap_used_after);
+    serial_puts(" (before=");
+    put_dec(heap_used_before);
+    serial_puts("), mapped=");
+    put_dec(heap_mapped_after);
+    serial_puts("\n");
+    serial_puts("  PMM frames   : before=");
+    put_dec(free_before);
+    serial_puts(" after=");
+    put_dec(free_after);
+    serial_puts("\n");
+
+    bool pmm_ok = ((int64_t)free_after + heap_delta_frames) >= (int64_t)free_before;
+    bool heap_ok = heap_used_after <= heap_used_before;
+
+    if (pc_ok && epipe_ok && r3_ok && pmm_ok && heap_ok) {
+        serial_puts("[pipetest] PASS: M10 UNIX pipes & IPC verified with 0 leaks.\n");
+    } else {
+        serial_puts("[pipetest] FAIL: One or more M10 pipe checks failed.\n");
+    }
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -2138,6 +2325,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "pipetest")) {
+        cmd_pipetest();
     } else if (s_eq(line, "proctest")) {
         cmd_proctest();
     } else if (s_eq(line, "m8test")) {

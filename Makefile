@@ -60,6 +60,7 @@ C_SRCS := \
 	src/mm/vmm.c \
 	src/mm/heap.c \
 	src/proc/proc.c \
+	src/ipc/pipe.c \
 	src/sched/sched.c \
 	src/sync/sync.c \
 	src/fs/vfs.c \
