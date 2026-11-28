@@ -73,20 +73,34 @@ exception_common:
     push r14
     push r15
 
-    ; RDI = pointer to normalized exception frame
+    ; Preserve original exception frame RSP in callee-saved RBX
+    mov rbx, rsp
     mov rdi, rsp
     and rsp, -16
 
     ; System V ABI: direction flag must be clear for C
     cld
 
-    ; Align the stack for the System V AMD64 ABI
     call exception_dispatch
 
-    ; Fatal dispatcher must never return
-exception_halt:
-    cli
-    hlt
-    jmp exception_halt
+    ; Recoverable exception (e.g. demand-paged #PF): restore registers and iretq
+    mov rsp, rbx
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    add rsp, 16
+    iretq
 
 section .note.GNU-stack noalloc noexec nowrite

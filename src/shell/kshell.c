@@ -75,6 +75,8 @@ static void cmd_help(void)
         "  fault                Trigger a controlled #PF to test CR2 fault diagnostics\n"
         "  quit                 Exit QEMU immediately via isa-debug-exit (0xF4)\n"
         "  halt                 Disable interrupts and halt CPU\n"
+        "  fdtest               Verify per-process FD table and file syscalls (M1)\n"
+        "  pgtest               Verify demand paging and stack guard page (M4)\n"
     );
 }
 
@@ -751,6 +753,202 @@ static void cmd_fdtest(void)
     serial_puts("[fdtest] PASS: per-process FD table and SYS_OPEN/SYS_READ/SYS_SEEK/SYS_CLOSE verified (0 leaked frames).\n");
 }
 
+static void cmd_pgtest(void)
+{
+    const uint64_t code_va         = 0x0000000000400000ULL;
+    const uint64_t data_demand_va  = 0x0000000000600000ULL;
+    const uint64_t stack_guard_va  = 0x00000000007FD000ULL;
+    const uint64_t stack_demand_va = 0x00000000007FE000ULL;
+    const uint64_t stack_top_va    = 0x00000000007FF000ULL;
+
+    /* Test 1: Demand-zero data page + demand-paged stack growth */
+    size_t free_before_1 = pmm_free_frame_count();
+    uint64_t faults_before_1 = vmm_demand_fault_count();
+
+    uintptr_t pml4_1 = vmm_create_user_pml4();
+    uintptr_t code_f1 = pmm_alloc_frame();
+    uintptr_t stk_f1  = pmm_alloc_frame();
+    if (pml4_1 == 0 || code_f1 == 0 || stk_f1 == 0) {
+        if (code_f1) pmm_free_frame(code_f1);
+        if (stk_f1)  pmm_free_frame(stk_f1);
+        if (pml4_1)  vmm_destroy_user_pml4(pml4_1);
+        serial_puts("[pgtest] FAIL: frame allocation failed (test 1).\n");
+        return;
+    }
+
+    if (!vmm_map_page(pml4_1, code_va, code_f1, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4_1, stack_top_va, stk_f1, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_demand_page(pml4_1, data_demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_demand_page(pml4_1, stack_demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_guard_page(pml4_1, stack_guard_va)) {
+        vmm_unmap_page(pml4_1, code_va);
+        vmm_unmap_page(pml4_1, stack_top_va);
+        pmm_free_frame(code_f1);
+        pmm_free_frame(stk_f1);
+        vmm_destroy_user_pml4(pml4_1);
+        serial_puts("[pgtest] FAIL: setup failed (test 1).\n");
+        return;
+    }
+
+    vmm_switch_pml4(pml4_1);
+    uint8_t *ucode1 = (uint8_t *)(uintptr_t)code_va;
+    for (size_t i = 0; i < 4096; ++i) {
+        ucode1[i] = 0x90;
+    }
+
+    /* Ring 3 demand-paging stub:
+     * r8  = *(uint64_t *)0x600000        -> #PF #1 (demand zero -> must be 0)
+     * *(uint64_t *)0x600000 = 42; r9 = *(uint64_t *)0x600000
+     * rsp -= 0x1000 (into 0x7FE000)      -> #PF #2 (demand stack page)
+     * *(uint64_t *)rsp = 35; r10 = *(uint64_t *)rsp; rsp += 0x1000
+     * exit(r8 + r9 + r10)                -> 77 iff zero-fill + write + stack growth worked
+     */
+    const uint8_t stub1[] = {
+        0x48, 0xc7, 0xc3, 0x00, 0x00, 0x60, 0x00,        /* mov rbx, 0x600000 */
+        0x4c, 0x8b, 0x03,                                /* mov r8, [rbx] */
+        0x48, 0xc7, 0x03, 0x2a, 0x00, 0x00, 0x00,        /* mov qword [rbx], 42 */
+        0x4c, 0x8b, 0x0b,                                /* mov r9, [rbx] */
+        0x48, 0x81, 0xec, 0x00, 0x10, 0x00, 0x00,        /* sub rsp, 0x1000 */
+        0x48, 0xc7, 0x04, 0x24, 0x23, 0x00, 0x00, 0x00,  /* mov qword [rsp], 35 */
+        0x4c, 0x8b, 0x14, 0x24,                          /* mov r10, [rsp] */
+        0x48, 0x81, 0xc4, 0x00, 0x10, 0x00, 0x00,        /* add rsp, 0x1000 */
+        0x4c, 0x89, 0xc7,                                /* mov rdi, r8 */
+        0x4c, 0x01, 0xcf,                                /* add rdi, r9 */
+        0x4c, 0x01, 0xd7,                                /* add rdi, r10 */
+        0x48, 0xc7, 0xc0, 0x04, 0x00, 0x00, 0x00,        /* mov rax, 4 (SYS_EXIT) */
+        0x0f, 0x05                                       /* syscall */
+    };
+    for (size_t i = 0; i < sizeof(stub1); ++i) {
+        ucode1[i] = stub1[i];
+    }
+
+    vmm_switch_pml4(vmm_kernel_pml4());
+    vmm_unmap_page(pml4_1, code_va);
+    if (!vmm_map_page(pml4_1, code_va, code_f1, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4_1, stack_top_va);
+        pmm_free_frame(code_f1);
+        pmm_free_frame(stk_f1);
+        vmm_destroy_user_pml4(pml4_1);
+        serial_puts("[pgtest] FAIL: remap failed (test 1).\n");
+        return;
+    }
+
+    uint64_t exit_1 = 0;
+    vmm_switch_pml4(pml4_1);
+    bool ok_1 = usermode_exec_entry(code_va, stack_top_va + 4096ULL - 16ULL, &exit_1);
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4_1, code_va);
+    vmm_unmap_page(pml4_1, stack_top_va);
+    pmm_free_frame(code_f1);
+    pmm_free_frame(stk_f1);
+    vmm_destroy_user_pml4(pml4_1);
+
+    uint64_t demand_delta_1 = vmm_demand_fault_count() - faults_before_1;
+    size_t free_after_1 = pmm_free_frame_count();
+    size_t leaked_1 = (free_before_1 > free_after_1) ? (free_before_1 - free_after_1) : 0;
+
+    if (!ok_1 || exit_1 != 77ULL || demand_delta_1 != 2ULL || leaked_1 != 0) {
+        serial_puts("[pgtest] FAIL (demand paging): ok=");
+        put_dec(ok_1 ? 1ULL : 0ULL);
+        serial_puts(" exit=");
+        put_dec(exit_1);
+        serial_puts(" faults=");
+        put_dec(demand_delta_1);
+        serial_puts(" leaked=");
+        put_dec(leaked_1);
+        serial_puts("\n");
+        return;
+    }
+
+    /* Test 2: Stack guard page violation must terminate Ring 3 with #PF (142) */
+    size_t free_before_2 = pmm_free_frame_count();
+    uint64_t faults_before_2 = vmm_demand_fault_count();
+
+    uintptr_t pml4_2 = vmm_create_user_pml4();
+    uintptr_t code_f2 = pmm_alloc_frame();
+    uintptr_t stk_f2  = pmm_alloc_frame();
+    if (pml4_2 == 0 || code_f2 == 0 || stk_f2 == 0) {
+        if (code_f2) pmm_free_frame(code_f2);
+        if (stk_f2)  pmm_free_frame(stk_f2);
+        if (pml4_2)  vmm_destroy_user_pml4(pml4_2);
+        serial_puts("[pgtest] FAIL: frame allocation failed (test 2).\n");
+        return;
+    }
+
+    if (!vmm_map_page(pml4_2, code_va, code_f2, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4_2, stack_top_va, stk_f2, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_demand_page(pml4_2, stack_demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_guard_page(pml4_2, stack_guard_va)) {
+        vmm_unmap_page(pml4_2, code_va);
+        vmm_unmap_page(pml4_2, stack_top_va);
+        pmm_free_frame(code_f2);
+        pmm_free_frame(stk_f2);
+        vmm_destroy_user_pml4(pml4_2);
+        serial_puts("[pgtest] FAIL: setup failed (test 2).\n");
+        return;
+    }
+
+    vmm_switch_pml4(pml4_2);
+    uint8_t *ucode2 = (uint8_t *)(uintptr_t)code_va;
+    for (size_t i = 0; i < 4096; ++i) {
+        ucode2[i] = 0x90;
+    }
+
+    /* Touch guard page 0x7FDFF0 -> must fault and abort with 128 + 14 = 142 */
+    const uint8_t stub2[] = {
+        0x48, 0xc7, 0xc3, 0xf0, 0xdf, 0x7f, 0x00,        /* mov rbx, 0x7FDFF0 */
+        0x48, 0xc7, 0x03, 0x99, 0x00, 0x00, 0x00,        /* mov qword [rbx], 0x99 */
+        0x48, 0x31, 0xff,                                /* xor rdi, rdi */
+        0x48, 0xc7, 0xc0, 0x04, 0x00, 0x00, 0x00,        /* mov rax, 4 (SYS_EXIT) */
+        0x0f, 0x05                                       /* syscall */
+    };
+    for (size_t i = 0; i < sizeof(stub2); ++i) {
+        ucode2[i] = stub2[i];
+    }
+
+    vmm_switch_pml4(vmm_kernel_pml4());
+    vmm_unmap_page(pml4_2, code_va);
+    if (!vmm_map_page(pml4_2, code_va, code_f2, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4_2, stack_top_va);
+        pmm_free_frame(code_f2);
+        pmm_free_frame(stk_f2);
+        vmm_destroy_user_pml4(pml4_2);
+        serial_puts("[pgtest] FAIL: remap failed (test 2).\n");
+        return;
+    }
+
+    uint64_t exit_2 = 0;
+    vmm_switch_pml4(pml4_2);
+    bool ok_2 = usermode_exec_entry(code_va, stack_top_va + 4096ULL - 16ULL, &exit_2);
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4_2, code_va);
+    vmm_unmap_page(pml4_2, stack_top_va);
+    pmm_free_frame(code_f2);
+    pmm_free_frame(stk_f2);
+    vmm_destroy_user_pml4(pml4_2);
+
+    uint64_t demand_delta_2 = vmm_demand_fault_count() - faults_before_2;
+    size_t free_after_2 = pmm_free_frame_count();
+    size_t leaked_2 = (free_before_2 > free_after_2) ? (free_before_2 - free_after_2) : 0;
+
+    if (!ok_2 || exit_2 != 142ULL || demand_delta_2 != 0ULL || leaked_2 != 0) {
+        serial_puts("[pgtest] FAIL (guard page): ok=");
+        put_dec(ok_2 ? 1ULL : 0ULL);
+        serial_puts(" exit=");
+        put_dec(exit_2);
+        serial_puts(" faults=");
+        put_dec(demand_delta_2);
+        serial_puts(" leaked=");
+        put_dec(leaked_2);
+        serial_puts("\n");
+        return;
+    }
+
+    serial_puts("[pgtest] PASS: demand zero-fill, demand stack growth (2 faults), and stack guard page (#PF=142) verified (0 leaked frames).\n");
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -965,6 +1163,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "pgtest")) {
+        cmd_pgtest();
     } else if (s_eq(line, "fdtest")) {
         cmd_fdtest();
     } else if (s_eq(line, "audittest")) {

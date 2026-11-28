@@ -23,6 +23,7 @@
 
 #define USER_STACK_BASE     0x00000000007FC000ULL
 #define USER_STACK_PAGES    4ULL
+#define USER_STACK_GUARD    (USER_STACK_BASE - 0x1000ULL)
 #define MAX_MAPPED_USER_PAGES 64
 
 typedef struct {
@@ -135,6 +136,12 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         uint64_t seg_end_raw = ph->p_vaddr + ph->p_memsz;
         uint64_t seg_end = (seg_end_raw + 0xFFFULL) & ~0xFFFULL;
 
+        uint64_t stack_limit = USER_STACK_BASE + (USER_STACK_PAGES * 0x1000ULL);
+        if (seg_start < stack_limit && seg_end > USER_STACK_GUARD) {
+            cleanup_user_space(user_pml4, mapped, mapped_count);
+            return false;
+        }
+
         uint64_t final_flags = VMM_PRESENT | VMM_USER;
         if ((ph->p_flags & PF_W) != 0) {
             final_flags |= VMM_WRITABLE | VMM_NO_EXECUTE;
@@ -206,27 +213,38 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         }
     }
 
-    /* Map private 16 KiB RW+NX user stack */
-    for (uint64_t p = 0; p < USER_STACK_PAGES; ++p) {
-        if (mapped_count >= MAX_MAPPED_USER_PAGES) {
-            cleanup_user_space(user_pml4, mapped, mapped_count);
-            return false;
-        }
-        uint64_t vaddr = USER_STACK_BASE + (p * 0x1000ULL);
-        uintptr_t frame = pmm_alloc_frame();
-        if (frame == 0 ||
-            !vmm_map_page(user_pml4, vaddr, frame,
-                          VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
-            if (frame != 0) {
-                pmm_free_frame(frame);
-            }
-            cleanup_user_space(user_pml4, mapped, mapped_count);
-            return false;
-        }
-        mapped[mapped_count].vaddr = vaddr;
-        mapped[mapped_count].paddr = frame;
-        mapped_count++;
+    /* Install unmapped stack guard page + demand-paged lower stack + eager top page */
+    if (!vmm_mark_guard_page(user_pml4, USER_STACK_GUARD)) {
+        cleanup_user_space(user_pml4, mapped, mapped_count);
+        return false;
     }
+
+    for (uint64_t p = 0; p + 1ULL < USER_STACK_PAGES; ++p) {
+        uint64_t vaddr = USER_STACK_BASE + (p * 0x1000ULL);
+        if (!vmm_mark_demand_page(user_pml4, vaddr, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+            cleanup_user_space(user_pml4, mapped, mapped_count);
+            return false;
+        }
+    }
+
+    if (mapped_count >= MAX_MAPPED_USER_PAGES) {
+        cleanup_user_space(user_pml4, mapped, mapped_count);
+        return false;
+    }
+    uint64_t top_stack_va = USER_STACK_BASE + ((USER_STACK_PAGES - 1ULL) * 0x1000ULL);
+    uintptr_t top_stack_frame = pmm_alloc_frame();
+    if (top_stack_frame == 0 ||
+        !vmm_map_page(user_pml4, top_stack_va, top_stack_frame,
+                      VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        if (top_stack_frame != 0) {
+            pmm_free_frame(top_stack_frame);
+        }
+        cleanup_user_space(user_pml4, mapped, mapped_count);
+        return false;
+    }
+    mapped[mapped_count].vaddr = top_stack_va;
+    mapped[mapped_count].paddr = top_stack_frame;
+    mapped_count++;
 
     uint64_t user_rsp = USER_STACK_BASE + (USER_STACK_PAGES * 0x1000ULL) - 16ULL;
     uint64_t exit_code = 0;

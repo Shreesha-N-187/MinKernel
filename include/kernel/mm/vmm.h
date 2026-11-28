@@ -13,6 +13,9 @@
 #define VMM_CACHE_DISABLE (1ULL << 4)
 #define VMM_HUGE_PAGE     (1ULL << 7)
 #define VMM_GLOBAL        (1ULL << 8)
+#define VMM_DEMAND        (1ULL << 9)
+#define VMM_GUARD         (1ULL << 10)
+#define VMM_OWNED         (1ULL << 11)
 #define VMM_NO_EXECUTE    (1ULL << 63)
 
 #define VMM_ADDR_MASK     0x000FFFFFFFFFF000ULL
@@ -32,5 +35,16 @@ bool vmm_map_page(uintptr_t pml4_phys, uintptr_t virt, uintptr_t phys, uint64_t 
 uintptr_t vmm_unmap_page(uintptr_t pml4_phys, uintptr_t virt);
 uintptr_t vmm_virt_to_phys(uintptr_t pml4_phys, uintptr_t virt);
 bool vmm_range_accessible(uintptr_t pml4_phys, uintptr_t virt, size_t len, bool require_write);
+
+typedef enum {
+    VMM_PF_UNHANDLED = 0,
+    VMM_PF_HANDLED = 1,
+    VMM_PF_GUARD_VIOLATION = 2
+} vmm_pf_result_t;
+
+bool vmm_mark_demand_page(uintptr_t pml4_phys, uintptr_t virt, uint64_t flags);
+bool vmm_mark_guard_page(uintptr_t pml4_phys, uintptr_t virt);
+vmm_pf_result_t vmm_handle_page_fault(uintptr_t pml4_phys, uintptr_t fault_addr, uint64_t error_code);
+uint64_t vmm_demand_fault_count(void);
 
 #endif

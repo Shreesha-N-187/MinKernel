@@ -2,6 +2,7 @@
 #include "kernel/arch/x86_64/exception_frame.h"
 #include "kernel/arch/x86_64/syscall.h"
 #include "kernel/drivers/serial.h"
+#include "kernel/mm/vmm.h"
 
 static const char *const exception_names[32] = {
     "#DE Divide Error",
@@ -78,10 +79,26 @@ static void print_page_fault_details(uint64_t err)
     serial_puts("\n");
 }
 
-__attribute__((noreturn))
 void exception_dispatch(struct x86_64_exception_frame *frame)
 {
     bool from_user = (frame->cs & 0x3ULL) == 3ULL;
+
+    if (frame->vector == 14) {
+        uint64_t cr2 = read_cr2();
+        uintptr_t cr3 = (uintptr_t)(read_cr3() & VMM_ADDR_MASK);
+        vmm_pf_result_t pf_res = vmm_handle_page_fault(cr3, (uintptr_t)cr2, frame->error_code);
+        if (pf_res == VMM_PF_HANDLED) {
+            return;
+        }
+        if (pf_res == VMM_PF_GUARD_VIOLATION && from_user) {
+            serial_puts("\n[MinKernel] Stack guard page hit (CPL=3) RIP=");
+            serial_put_hex64(frame->rip);
+            serial_puts(" CR2=");
+            serial_put_hex64(cr2);
+            serial_puts(" -> terminating user task.\n");
+            usermode_abort_from_fault(frame->vector);
+        }
+    }
 
     if (from_user) {
         serial_puts("\n[MinKernel] User process fault (CPL=3): ");

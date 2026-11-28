@@ -14,6 +14,7 @@ extern char __data_end[];
 
 static uint64_t g_hhdm_offset = 0;
 static uintptr_t g_kernel_pml4 = 0;
+static uint64_t g_demand_fault_count = 0;
 
 static inline uint64_t align_up(uint64_t val, uint64_t align)
 {
@@ -336,6 +337,12 @@ void vmm_destroy_user_pml4(uintptr_t user_pml4_phys)
                     continue;
                 }
                 uintptr_t pt_phys = (uintptr_t)(pd[k] & VMM_ADDR_MASK);
+                uint64_t *pt = phys_to_table(pt_phys);
+                for (size_t l = 0; l < 512; ++l) {
+                    if ((pt[l] & (VMM_PRESENT | VMM_OWNED)) == (VMM_PRESENT | VMM_OWNED)) {
+                        pmm_free_frame((uintptr_t)(pt[l] & VMM_ADDR_MASK));
+                    }
+                }
                 pmm_free_frame(pt_phys);
             }
             pmm_free_frame(pd_phys);
@@ -344,6 +351,156 @@ void vmm_destroy_user_pml4(uintptr_t user_pml4_phys)
     }
 
     pmm_free_frame(user_pml4_phys);
+}
+
+
+bool vmm_mark_demand_page(uintptr_t pml4_phys, uintptr_t virt, uint64_t flags)
+{
+    if (pml4_phys == 0 || (virt & (PAGE_SIZE - 1ULL)) != 0 ||
+        virt < PAGE_SIZE || virt >= 0x0000800000000000ULL) {
+        return false;
+    }
+
+    size_t pml4_idx = (virt >> 39) & 0x1FFU;
+    size_t pdpt_idx = (virt >> 30) & 0x1FFU;
+    size_t pd_idx   = (virt >> 21) & 0x1FFU;
+    size_t pt_idx   = (virt >> 12) & 0x1FFU;
+
+    bool is_user = (flags & VMM_USER) != 0;
+
+    uint64_t *pml4 = phys_to_table(pml4_phys);
+    uint64_t *pdpt = get_or_create_next_table(pml4, pml4_idx, is_user);
+    if (pdpt == NULL) {
+        return false;
+    }
+
+    uint64_t *pd = get_or_create_next_table(pdpt, pdpt_idx, is_user);
+    if (pd == NULL) {
+        return false;
+    }
+
+    uint64_t *pt = get_or_create_next_table(pd, pd_idx, is_user);
+    if (pt == NULL) {
+        return false;
+    }
+
+    uint64_t stored_flags = (flags & (VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) | VMM_DEMAND;
+    pt[pt_idx] = stored_flags;
+    invlpg(virt);
+    return true;
+}
+
+bool vmm_mark_guard_page(uintptr_t pml4_phys, uintptr_t virt)
+{
+    if (pml4_phys == 0 || (virt & (PAGE_SIZE - 1ULL)) != 0 ||
+        virt < PAGE_SIZE || virt >= 0x0000800000000000ULL) {
+        return false;
+    }
+
+    size_t pml4_idx = (virt >> 39) & 0x1FFU;
+    size_t pdpt_idx = (virt >> 30) & 0x1FFU;
+    size_t pd_idx   = (virt >> 21) & 0x1FFU;
+    size_t pt_idx   = (virt >> 12) & 0x1FFU;
+
+    uint64_t *pml4 = phys_to_table(pml4_phys);
+    uint64_t *pdpt = get_or_create_next_table(pml4, pml4_idx, true);
+    if (pdpt == NULL) {
+        return false;
+    }
+
+    uint64_t *pd = get_or_create_next_table(pdpt, pdpt_idx, true);
+    if (pd == NULL) {
+        return false;
+    }
+
+    uint64_t *pt = get_or_create_next_table(pd, pd_idx, true);
+    if (pt == NULL) {
+        return false;
+    }
+
+    pt[pt_idx] = VMM_GUARD;
+    invlpg(virt);
+    return true;
+}
+
+vmm_pf_result_t vmm_handle_page_fault(uintptr_t pml4_phys, uintptr_t fault_addr, uint64_t error_code)
+{
+    if (pml4_phys == 0 || g_hhdm_offset == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    /* Only non-present faults in canonical user lower half can be guard/demand entries */
+    if ((error_code & (1ULL << 0)) != 0 ||
+        fault_addr < PAGE_SIZE || fault_addr >= 0x0000800000000000ULL) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    uintptr_t page_virt = (uintptr_t)align_down((uint64_t)fault_addr, PAGE_SIZE);
+    size_t pml4_idx = (page_virt >> 39) & 0x1FFU;
+    size_t pdpt_idx = (page_virt >> 30) & 0x1FFU;
+    size_t pd_idx   = (page_virt >> 21) & 0x1FFU;
+    size_t pt_idx   = (page_virt >> 12) & 0x1FFU;
+
+    uint64_t *pml4 = phys_to_table(pml4_phys);
+    if ((pml4[pml4_idx] & VMM_PRESENT) == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    uint64_t *pdpt = phys_to_table((uintptr_t)(pml4[pml4_idx] & VMM_ADDR_MASK));
+    if ((pdpt[pdpt_idx] & VMM_PRESENT) == 0 || (pdpt[pdpt_idx] & VMM_HUGE_PAGE) != 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    uint64_t *pd = phys_to_table((uintptr_t)(pdpt[pdpt_idx] & VMM_ADDR_MASK));
+    if ((pd[pd_idx] & VMM_PRESENT) == 0 || (pd[pd_idx] & VMM_HUGE_PAGE) != 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    uint64_t *pt = phys_to_table((uintptr_t)(pd[pd_idx] & VMM_ADDR_MASK));
+    uint64_t pte = pt[pt_idx];
+    if ((pte & VMM_PRESENT) != 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    if ((pte & VMM_GUARD) != 0) {
+        return VMM_PF_GUARD_VIOLATION;
+    }
+
+    if ((pte & VMM_DEMAND) == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    bool is_write = (error_code & (1ULL << 1)) != 0;
+    bool is_user  = (error_code & (1ULL << 2)) != 0;
+    bool is_exec  = (error_code & (1ULL << 4)) != 0;
+
+    if (is_user && (pte & VMM_USER) == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+    if (is_write && (pte & VMM_WRITABLE) == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+    if (is_exec && (pte & VMM_NO_EXECUTE) != 0) {
+        return VMM_PF_UNHANDLED;
+    }
+
+    uintptr_t frame = pmm_alloc_frame();
+    if (frame == 0) {
+        return VMM_PF_UNHANDLED;
+    }
+    zero_page_phys(frame);
+
+    uint64_t final_flags = (pte & (VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) |
+                           VMM_PRESENT | VMM_OWNED;
+    pt[pt_idx] = (frame & VMM_ADDR_MASK) | final_flags;
+    invlpg(page_virt);
+    g_demand_fault_count++;
+    return VMM_PF_HANDLED;
+}
+
+uint64_t vmm_demand_fault_count(void)
+{
+    return g_demand_fault_count;
 }
 
 static bool page_has_user_perms(uintptr_t pml4_phys, uintptr_t page_virt, bool require_write)
@@ -384,7 +541,17 @@ static bool page_has_user_perms(uintptr_t pml4_phys, uintptr_t page_virt, bool r
 
     uint64_t *pt = phys_to_table((uintptr_t)(pde & VMM_ADDR_MASK));
     uint64_t pte = pt[pt_idx];
-    return (pte & req_flags) == req_flags;
+    if ((pte & req_flags) == req_flags) {
+        return true;
+    }
+    if ((pte & VMM_PRESENT) == 0 && (pte & VMM_DEMAND) != 0) {
+        uint64_t demand_req = VMM_USER | (require_write ? VMM_WRITABLE : 0ULL);
+        if ((pte & demand_req) == demand_req) {
+            uint64_t synth_err = (1ULL << 2) | (require_write ? (1ULL << 1) : 0ULL);
+            return vmm_handle_page_fault(pml4_phys, page_virt, synth_err) == VMM_PF_HANDLED;
+        }
+    }
+    return false;
 }
 
 bool vmm_range_accessible(uintptr_t pml4_phys, uintptr_t virt, size_t len, bool require_write)
