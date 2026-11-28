@@ -1,4 +1,6 @@
 #include <kernel/mm/heap.h>
+#include <kernel/mm/vmm.h>
+#include <kernel/proc/proc.h>
 #include <kernel/sched/sched.h>
 
 #define KTHREAD_STACK_SIZE 8192ULL
@@ -84,6 +86,7 @@ static kthread_t *kthread_alloc_internal(kthread_entry_t entry, void *arg, bool 
     thread->rsp = (uint64_t)(uintptr_t)sp;
     thread->stack_base = stack;
     thread->stack_size = KTHREAD_STACK_SIZE;
+    thread->proc = NULL;
 
     thread->next = current_thread->next;
     current_thread->next = thread;
@@ -103,6 +106,7 @@ bool sched_init(void)
     boot->rsp = 0;
     boot->stack_base = NULL;
     boot->stack_size = 0;
+    boot->proc = NULL;
     boot->next = boot;
 
     current_thread = boot;
@@ -169,6 +173,20 @@ static void schedule_locked(void)
     chosen->state = KTHREAD_RUNNING;
     current_thread = chosen;
     switch_count++;
+
+    if (prev->proc == NULL) {
+        uintptr_t cur_cr3 = 0;
+        __asm__ volatile ("mov %%cr3, %0" : "=r"(cur_cr3));
+        prev->saved_cr3 = cur_cr3;
+    }
+
+    if (chosen->proc != NULL) {
+        proc_activate_context(chosen->proc);
+    } else {
+        proc_set_current(NULL);
+        uintptr_t target_cr3 = (chosen->saved_cr3 != 0) ? chosen->saved_cr3 : vmm_kernel_pml4();
+        vmm_switch_pml4(target_cr3);
+    }
 
     kthread_context_switch(&prev->rsp, chosen->rsp);
 }
@@ -334,4 +352,16 @@ size_t sched_snapshot(uint64_t *tids, kthread_state_t *states, size_t max_entrie
 
     irq_restore(flags);
     return count;
+}
+
+void kthread_set_process(kthread_t *thread, struct process *proc)
+{
+    if (thread != NULL) {
+        thread->proc = proc;
+    }
+}
+
+struct process *kthread_current_process(void)
+{
+    return (current_thread != NULL) ? current_thread->proc : NULL;
 }

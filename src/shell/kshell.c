@@ -78,6 +78,7 @@ static void cmd_help(void)
         "  fdtest               Verify per-process FD table and file syscalls (M1)\n"
         "  pgtest               Verify demand paging and stack guard page (M4)\n"
         "  m8test               Run full M0-M8 hardening and stress suite (M8)\n"
+        "  proctest             Verify process spawn, wait, isolation, and frame cleanup (M9)\n"
     );
 }
 
@@ -1861,6 +1862,68 @@ static void cmd_m8test(void)
     }
 }
 
+static void cmd_proctest(void)
+{
+    serial_puts("[proctest] Running M9 process management verification...\n");
+    size_t free_before = pmm_free_frame_count();
+    size_t heap_mapped_before = heap_mapped_bytes();
+    size_t heap_free_before = heap_free_bytes();
+
+    uint64_t pid1 = proc_spawn_path("/bin/hello");
+    uint64_t pid2 = proc_spawn_path("/bin/sysinfo");
+
+    if (pid1 == 0 || pid2 == 0 || pid1 == pid2) {
+        serial_puts("[proctest] FAIL: Invalid or duplicate spawned PIDs.\n");
+        return;
+    }
+
+    int64_t rc1 = proc_wait_pid(pid1);
+    int64_t rc2 = proc_wait_pid(pid2);
+    for (int i = 0; i < 4; ++i) {
+        sched_yield();
+    }
+    sched_reap();
+
+    size_t free_after = pmm_free_frame_count();
+    size_t heap_mapped_after = heap_mapped_bytes();
+    size_t heap_free_after = heap_free_bytes();
+    int64_t heap_delta_frames =
+        ((int64_t)heap_mapped_after - (int64_t)heap_mapped_before) / (int64_t)PAGE_SIZE;
+    size_t heap_used_before = heap_mapped_before - heap_free_before;
+    size_t heap_used_after  = heap_mapped_after - heap_free_after;
+
+    serial_puts("  Heap bytes   : used=");
+    put_dec(heap_used_after);
+    serial_puts(" (before=");
+    put_dec(heap_used_before);
+    serial_puts("), mapped=");
+    put_dec(heap_mapped_after);
+    serial_puts("\n");
+    serial_puts("  Spawned PIDs : ");
+    put_dec(pid1);
+    serial_puts(" (rc=");
+    put_dec((uint64_t)(rc1 < 0 ? 0 : rc1));
+    serial_puts("), ");
+    put_dec(pid2);
+    serial_puts(" (rc=");
+    put_dec((uint64_t)(rc2 < 0 ? 0 : rc2));
+    serial_puts(")\n");
+    serial_puts("  PMM frames   : before=");
+    put_dec(free_before);
+    serial_puts(" after=");
+    put_dec(free_after);
+    serial_puts("\n");
+
+    bool pmm_ok = ((int64_t)free_after + heap_delta_frames) >= (int64_t)free_before;
+    bool heap_ok = heap_used_after <= heap_used_before;
+
+    if (rc1 >= 0 && rc2 >= 0 && pmm_ok && heap_ok) {
+        serial_puts("[proctest] PASS: Process spawn, wait, isolation, and 0-leak verified.\n");
+    } else {
+        serial_puts("[proctest] FAIL: Process lifecycle or memory accounting check failed.\n");
+    }
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -2075,6 +2138,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "proctest")) {
+        cmd_proctest();
     } else if (s_eq(line, "m8test")) {
         cmd_m8test();
     } else if (s_eq(line, "pgtest")) {

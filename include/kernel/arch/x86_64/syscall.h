@@ -13,6 +13,9 @@
 #define SYS_READ    7ULL
 #define SYS_CLOSE   8ULL
 #define SYS_SEEK    9ULL
+#define SYS_SPAWN   10ULL
+#define SYS_WAIT    11ULL
+#define SYS_GETPID  12ULL
 
 #define O_CREAT     0x1ULL
 
@@ -24,7 +27,12 @@ typedef struct {
 } k_sysinfo_t;
 
 void syscall_init(void);
+struct process;
+
 bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out);
+bool usermode_exec_process(struct process *proc, uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out);
+uint64_t proc_spawn_path(const char *path);
+int64_t proc_wait_pid(uint64_t pid);
 bool usermode_run_demo(void);
 __attribute__((noreturn)) void usermode_abort_from_fault(uint64_t vector);
 

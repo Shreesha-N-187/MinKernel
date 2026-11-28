@@ -2,10 +2,12 @@
 #include <kernel/arch/x86_64/lapic.h>
 #include <kernel/arch/x86_64/syscall.h>
 #include <kernel/drivers/serial.h>
+#include <kernel/exec/elf.h>
 #include <kernel/fs/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
+#include <kernel/proc/proc.h>
 #include <kernel/sched/sched.h>
 #include <stddef.h>
 
@@ -29,23 +31,37 @@ static uint64_t saved_kernel_return_rsp = 0;
 static volatile uint64_t last_user_exit_code = 0;
 static volatile bool user_exited = false;
 static volatile bool in_usermode = false;
-
-#define MAX_USER_FDS 16
-#define FD_MIN_DYNAMIC 3
+static proc_fd_entry_t fallback_fd_table[PROC_MAX_FDS];
 
 typedef struct {
-    bool in_use;
-    vfs_node_t *node;
-    size_t offset;
-} user_fd_entry_t;
-
-static user_fd_entry_t proc_fd_table[MAX_USER_FDS];
+    process_t *proc;
+    uint64_t rip;
+    uint64_t rsp;
+} spawned_proc_arg_t;
 
 static inline uintptr_t read_active_cr3(void)
 {
     uintptr_t cr3 = 0;
     __asm__ volatile ("mov %%cr3, %0" : "=r"(cr3));
     return cr3;
+}
+
+static proc_fd_entry_t *active_fd_table(void)
+{
+    process_t *cur = proc_current();
+    if (cur != NULL) {
+        return cur->fds;
+    }
+    return fallback_fd_table;
+}
+
+static void fallback_fd_reset(void)
+{
+    for (int i = 0; i < PROC_MAX_FDS; ++i) {
+        fallback_fd_table[i].in_use = false;
+        fallback_fd_table[i].node = NULL;
+        fallback_fd_table[i].offset = 0;
+    }
 }
 
 static bool user_range_valid(uintptr_t addr, size_t len, bool require_write)
@@ -59,15 +75,6 @@ static bool user_range_valid(uintptr_t addr, size_t len, bool require_write)
 
     uintptr_t cr3 = read_active_cr3() & VMM_ADDR_MASK;
     return vmm_range_accessible(cr3, addr, len, require_write);
-}
-
-static void fd_table_reset(void)
-{
-    for (int i = 0; i < MAX_USER_FDS; ++i) {
-        proc_fd_table[i].in_use = false;
-        proc_fd_table[i].node = NULL;
-        proc_fd_table[i].offset = 0;
-    }
 }
 
 static bool copy_user_cstr(uintptr_t uaddr, char *out, size_t max_len)
@@ -123,6 +130,13 @@ static bool copy_from_user_buf(uint8_t *dst, uintptr_t uaddr, size_t len)
 __attribute__((noreturn))
 static void unwind_to_kernel_caller(uint64_t exit_code)
 {
+    process_t *cur_proc = proc_current();
+    if (cur_proc != NULL) {
+        proc_mark_zombie(cur_proc, (int)exit_code);
+    } else {
+        fallback_fd_reset();
+    }
+
     last_user_exit_code = exit_code;
     user_exited = true;
     in_usermode = false;
@@ -176,6 +190,9 @@ static inline void wrmsr(uint32_t msr, uint64_t val)
 
 void syscall_init(void)
 {
+    proc_init();
+    fallback_fd_reset();
+
     uint64_t efer = rdmsr(IA32_EFER_MSR);
     wrmsr(IA32_EFER_MSR, efer | EFER_SCE_BIT);
 
@@ -185,9 +202,98 @@ void syscall_init(void)
     wrmsr(IA32_FMASK_MSR, (1ULL << 9) | (1ULL << 10));
 }
 
+static void spawned_process_thread_entry(void *raw_arg)
+{
+    spawned_proc_arg_t *arg = (spawned_proc_arg_t *)raw_arg;
+    if (arg == NULL || arg->proc == NULL) {
+        return;
+    }
+
+    process_t *proc = arg->proc;
+    uint64_t rip = arg->rip;
+    uint64_t rsp = arg->rsp;
+    kfree(arg);
+
+    proc->state = PROC_RUNNING;
+    proc_activate_context(proc);
+
+    uint64_t exit_code = 0;
+    usermode_exec_process(proc, rip, rsp, &exit_code);
+    if (!proc->exited) {
+        proc_mark_zombie(proc, (int)exit_code);
+    }
+    proc_set_current(NULL);
+    vmm_switch_pml4(vmm_kernel_pml4());
+}
+
+uint64_t proc_spawn_path(const char *path)
+{
+    if (path == NULL) {
+        return PROC_INVALID_PID;
+    }
+
+    vfs_node_t *node = vfs_lookup(path);
+    if (node == NULL || node->type != VFS_FILE || node->size == 0) {
+        return PROC_INVALID_PID;
+    }
+
+    uint8_t *buf = (uint8_t *)kmalloc(node->size);
+    if (buf == NULL) {
+        return PROC_INVALID_PID;
+    }
+
+    size_t read_bytes = vfs_read(node, 0, buf, node->size);
+    if (read_bytes != node->size) {
+        kfree(buf);
+        return PROC_INVALID_PID;
+    }
+
+    process_t *parent = proc_current();
+    pid_t ppid = (parent != NULL) ? parent->pid : PROC_INVALID_PID;
+    process_t *child = NULL;
+    uint64_t entry_rip = 0;
+    uint64_t entry_rsp = 0;
+
+    bool built = elf64_build_process(buf, read_bytes, ppid, &child, &entry_rip, &entry_rsp);
+    kfree(buf);
+    if (!built || child == NULL) {
+        return PROC_INVALID_PID;
+    }
+
+    spawned_proc_arg_t *arg = (spawned_proc_arg_t *)kmalloc(sizeof(spawned_proc_arg_t));
+    if (arg == NULL) {
+        proc_destroy(child);
+        return PROC_INVALID_PID;
+    }
+    arg->proc = child;
+    arg->rip = entry_rip;
+    arg->rsp = entry_rsp;
+
+    kthread_t *t = kthread_create(spawned_process_thread_entry, arg);
+    if (t == NULL) {
+        kfree(arg);
+        proc_destroy(child);
+        return PROC_INVALID_PID;
+    }
+
+    kthread_set_process(t, child);
+    return child->pid;
+}
+
+int64_t proc_wait_pid(uint64_t pid)
+{
+    bool found = false;
+    int code = proc_wait((pid_t)pid, &found);
+    if (!found) {
+        return -1;
+    }
+    return (int64_t)code;
+}
+
 uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4)
 {
     (void)arg4;
+    proc_fd_entry_t *fd_table = active_fd_table();
 
     switch (num) {
         case SYS_WRITE: {
@@ -205,8 +311,8 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 }
                 return len;
             }
-            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
-                !proc_fd_table[arg1].in_use) {
+            if (arg1 < (uint64_t)PROC_FD_MIN_DYN || arg1 >= (uint64_t)PROC_MAX_FDS ||
+                !fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
             if (len == 0) {
@@ -226,8 +332,8 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 if (!copy_from_user_buf(ktmp, (uintptr_t)buf + total_written, chunk)) {
                     return (uint64_t)-1;
                 }
-                size_t put = vfs_write(proc_fd_table[fd].node, proc_fd_table[fd].offset, ktmp, chunk);
-                proc_fd_table[fd].offset += put;
+                size_t put = vfs_write(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
+                fd_table[fd].offset += put;
                 total_written += put;
                 if (put < chunk) {
                     break;
@@ -239,12 +345,16 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         case SYS_GETTID:
             return sched_current_tid();
 
+        case SYS_GETPID: {
+            process_t *cur = proc_current();
+            return (cur != NULL) ? cur->pid : 0ULL;
+        }
+
         case SYS_YIELD:
             sched_yield();
             return 0;
 
         case SYS_EXIT:
-            fd_table_reset();
             unwind_to_kernel_caller(arg1);
 
         case SYS_OPEN: {
@@ -260,11 +370,11 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             if (node == NULL || node->type != VFS_FILE) {
                 return (uint64_t)-1;
             }
-            for (int fd = FD_MIN_DYNAMIC; fd < MAX_USER_FDS; ++fd) {
-                if (!proc_fd_table[fd].in_use) {
-                    proc_fd_table[fd].in_use = true;
-                    proc_fd_table[fd].node = node;
-                    proc_fd_table[fd].offset = 0;
+            for (int fd = PROC_FD_MIN_DYN; fd < PROC_MAX_FDS; ++fd) {
+                if (!fd_table[fd].in_use) {
+                    fd_table[fd].in_use = true;
+                    fd_table[fd].node = node;
+                    fd_table[fd].offset = 0;
                     return (uint64_t)fd;
                 }
             }
@@ -272,8 +382,8 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         }
 
         case SYS_READ: {
-            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
-                !proc_fd_table[arg1].in_use) {
+            if (arg1 < (uint64_t)PROC_FD_MIN_DYN || arg1 >= (uint64_t)PROC_MAX_FDS ||
+                !fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
@@ -292,14 +402,14 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 if (chunk > sizeof(ktmp)) {
                     chunk = sizeof(ktmp);
                 }
-                size_t got = vfs_read(proc_fd_table[fd].node, proc_fd_table[fd].offset, ktmp, chunk);
+                size_t got = vfs_read(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
                 if (got == 0) {
                     break;
                 }
                 if (!copy_to_user_buf((uintptr_t)(ubuf + total_read), ktmp, got)) {
                     return (uint64_t)-1;
                 }
-                proc_fd_table[fd].offset += got;
+                fd_table[fd].offset += got;
                 total_read += got;
                 if (got < chunk) {
                     break;
@@ -309,25 +419,25 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
         }
 
         case SYS_CLOSE: {
-            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
-                !proc_fd_table[arg1].in_use) {
+            if (arg1 < (uint64_t)PROC_FD_MIN_DYN || arg1 >= (uint64_t)PROC_MAX_FDS ||
+                !fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
-            proc_fd_table[fd].in_use = false;
-            proc_fd_table[fd].node = NULL;
-            proc_fd_table[fd].offset = 0;
+            fd_table[fd].in_use = false;
+            fd_table[fd].node = NULL;
+            fd_table[fd].offset = 0;
             return 0;
         }
 
         case SYS_SEEK: {
-            if (arg1 < (uint64_t)FD_MIN_DYNAMIC || arg1 >= (uint64_t)MAX_USER_FDS ||
-                !proc_fd_table[arg1].in_use) {
+            if (arg1 < (uint64_t)PROC_FD_MIN_DYN || arg1 >= (uint64_t)PROC_MAX_FDS ||
+                !fd_table[arg1].in_use) {
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
             size_t off = (size_t)arg2;
-            proc_fd_table[fd].offset = off;
+            fd_table[fd].offset = off;
             return (uint64_t)off;
         }
 
@@ -342,6 +452,18 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             info->ctx_switches = sched_context_switches();
             return 0;
         }
+
+        case SYS_SPAWN: {
+            char path_buf[VFS_NAME_MAX * 2];
+            if (!copy_user_cstr((uintptr_t)arg1, path_buf, sizeof(path_buf))) {
+                return (uint64_t)-1;
+            }
+            pid_t pid = proc_spawn_path(path_buf);
+            return (pid == PROC_INVALID_PID) ? (uint64_t)-1 : (uint64_t)pid;
+        }
+
+        case SYS_WAIT:
+            return (uint64_t)proc_wait_pid(arg1);
 
         default:
             return (uint64_t)-1;
@@ -370,31 +492,49 @@ static void launch_and_capture_ring3(uint64_t user_rip, uint64_t user_rsp)
     );
 }
 
-bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out)
+bool usermode_exec_process(process_t *proc, uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out)
 {
-    void *kstack = kmalloc(8192);
-    if (kstack == NULL) {
-        return false;
+    uint64_t kstack_top = (proc != NULL && proc->kstack_top != 0) ? proc->kstack_top : 0;
+    void *fallback_kstack = NULL;
+
+    if (kstack_top == 0) {
+        fallback_kstack = kmalloc(8192);
+        if (fallback_kstack == NULL) {
+            return false;
+        }
+        kstack_top = ((uint64_t)(uintptr_t)fallback_kstack + 8192ULL) & ~0xFULL;
     }
 
-    uint64_t kstack_top = ((uint64_t)(uintptr_t)kstack + 8192ULL) & ~0xFULL;
     syscall_kernel_rsp = kstack_top;
     tss_set_rsp0(kstack_top);
 
-    fd_table_reset();
+    if (proc == NULL) {
+        fallback_fd_reset();
+    }
+
     user_exited = false;
     last_user_exit_code = 0;
     in_usermode = true;
 
     launch_and_capture_ring3(user_rip, user_rsp);
     in_usermode = false;
-    fd_table_reset();
 
-    kfree(kstack);
+    if (proc == NULL) {
+        fallback_fd_reset();
+    }
+    if (fallback_kstack != NULL) {
+        kfree(fallback_kstack);
+    }
+
     if (exit_code_out != NULL) {
         *exit_code_out = last_user_exit_code;
     }
     return user_exited;
+}
+
+bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_code_out)
+{
+    return usermode_exec_process(proc_current(), user_rip, user_rsp, exit_code_out);
 }
 
 __attribute__((naked))

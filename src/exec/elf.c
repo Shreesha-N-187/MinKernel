@@ -5,6 +5,7 @@
 #include <kernel/mm/heap.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
+#include <kernel/proc/proc.h>
 
 #define EI_NIDENT           16
 #define ELFMAG0             0x7F
@@ -69,9 +70,18 @@ static void cleanup_user_space(uintptr_t user_pml4, mapped_user_page_t *pages, s
     vmm_destroy_user_pml4(user_pml4);
 }
 
-bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_code_out)
-{
-    if (image == NULL || image_size < sizeof(elf64_ehdr_t)) {
+static bool prepare_user_address_space(
+    const uint8_t *image,
+    size_t image_size,
+    uintptr_t *pml4_out,
+    mapped_user_page_t *mapped_out,
+    size_t *mapped_count_out,
+    uint64_t *entry_rip_out,
+    uint64_t *entry_rsp_out
+) {
+    if (image == NULL || image_size < sizeof(elf64_ehdr_t) ||
+        pml4_out == NULL || mapped_out == NULL || mapped_count_out == NULL ||
+        entry_rip_out == NULL || entry_rsp_out == NULL) {
         return false;
     }
 
@@ -95,30 +105,25 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         return false;
     }
 
-    if (ehdr->e_phnum > 0) {
-        if (ehdr->e_phentsize != sizeof(elf64_phdr_t)) {
-            return false;
-        }
-        if ((uint64_t)ehdr->e_phnum > UINT64_MAX / sizeof(elf64_phdr_t)) {
-            return false;
-        }
-        uint64_t ph_bytes = (uint64_t)ehdr->e_phnum * sizeof(elf64_phdr_t);
-        if (ehdr->e_phoff > (uint64_t)image_size || ph_bytes > (uint64_t)image_size - ehdr->e_phoff) {
-            return false;
-        }
+    if (ehdr->e_phentsize != sizeof(elf64_phdr_t)) {
+        return false;
+    }
+    if ((uint64_t)ehdr->e_phnum > UINT64_MAX / sizeof(elf64_phdr_t)) {
+        return false;
+    }
+    uint64_t ph_bytes = (uint64_t)ehdr->e_phnum * sizeof(elf64_phdr_t);
+    if (ehdr->e_phoff > (uint64_t)image_size || ph_bytes > (uint64_t)image_size - ehdr->e_phoff) {
+        return false;
     }
 
-    /* Create an isolated per-process PML4 address space */
     uintptr_t user_pml4 = vmm_create_user_pml4();
     if (user_pml4 == 0) {
         return false;
     }
 
-    mapped_user_page_t mapped[MAX_MAPPED_USER_PAGES];
     size_t mapped_count = 0;
     bool has_load = false;
     bool entry_valid = false;
-
     const elf64_phdr_t *phdrs = (const elf64_phdr_t *)(image + ehdr->e_phoff);
 
     for (uint16_t i = 0; i < ehdr->e_phnum; ++i) {
@@ -133,7 +138,7 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
             ph->p_vaddr < 0x1000ULL ||
             ph->p_vaddr >= user_va_limit ||
             ph->p_memsz > user_va_limit - ph->p_vaddr) {
-            cleanup_user_space(user_pml4, mapped, mapped_count);
+            cleanup_user_space(user_pml4, mapped_out, mapped_count);
             return false;
         }
 
@@ -143,7 +148,7 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
 
         uint64_t stack_limit = USER_STACK_BASE + (USER_STACK_PAGES * 0x1000ULL);
         if (seg_start < stack_limit && seg_end > USER_STACK_GUARD) {
-            cleanup_user_space(user_pml4, mapped, mapped_count);
+            cleanup_user_space(user_pml4, mapped_out, mapped_count);
             return false;
         }
 
@@ -157,17 +162,13 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         for (uint64_t page = seg_start; page < seg_end; page += 0x1000ULL) {
             bool already_mapped = false;
             for (size_t m = 0; m < mapped_count; ++m) {
-                if (mapped[m].vaddr == page) {
+                if (mapped_out[m].vaddr == page) {
                     already_mapped = true;
                     break;
                 }
             }
-            if (already_mapped) {
-                cleanup_user_space(user_pml4, mapped, mapped_count);
-                return false;
-            }
-            if (mapped_count >= MAX_MAPPED_USER_PAGES) {
-                cleanup_user_space(user_pml4, mapped, mapped_count);
+            if (already_mapped || mapped_count >= MAX_MAPPED_USER_PAGES) {
+                cleanup_user_space(user_pml4, mapped_out, mapped_count);
                 return false;
             }
 
@@ -177,16 +178,15 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
                 if (frame != 0) {
                     pmm_free_frame(frame);
                 }
-                cleanup_user_space(user_pml4, mapped, mapped_count);
+                cleanup_user_space(user_pml4, mapped_out, mapped_count);
                 return false;
             }
 
-            mapped[mapped_count].vaddr = page;
-            mapped[mapped_count].paddr = frame;
+            mapped_out[mapped_count].vaddr = page;
+            mapped_out[mapped_count].paddr = frame;
             mapped_count++;
         }
 
-        /* Temporarily activate user_pml4 to populate segment bytes & zero .bss */
         vmm_switch_pml4(user_pml4);
 
         for (uint64_t page = seg_start; page < seg_end; page += 0x1000ULL) {
@@ -204,13 +204,12 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
 
         vmm_switch_pml4(vmm_kernel_pml4());
 
-        /* Apply strict W^X permissions in user_pml4 */
         for (uint64_t page = seg_start; page < seg_end; page += 0x1000ULL) {
             for (size_t m = 0; m < mapped_count; ++m) {
-                if (mapped[m].vaddr == page) {
+                if (mapped_out[m].vaddr == page) {
                     vmm_unmap_page(user_pml4, page);
-                    if (!vmm_map_page(user_pml4, page, mapped[m].paddr, final_flags)) {
-                        cleanup_user_space(user_pml4, mapped, mapped_count);
+                    if (!vmm_map_page(user_pml4, page, mapped_out[m].paddr, final_flags)) {
+                        cleanup_user_space(user_pml4, mapped_out, mapped_count);
                         return false;
                     }
                     break;
@@ -228,28 +227,28 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
     }
 
     if (!has_load || !entry_valid) {
-        cleanup_user_space(user_pml4, mapped, mapped_count);
+        cleanup_user_space(user_pml4, mapped_out, mapped_count);
         return false;
     }
 
-    /* Install unmapped stack guard page + demand-paged lower stack + eager top page */
     if (!vmm_mark_guard_page(user_pml4, USER_STACK_GUARD)) {
-        cleanup_user_space(user_pml4, mapped, mapped_count);
+        cleanup_user_space(user_pml4, mapped_out, mapped_count);
         return false;
     }
 
     for (uint64_t p = 0; p + 1ULL < USER_STACK_PAGES; ++p) {
         uint64_t vaddr = USER_STACK_BASE + (p * 0x1000ULL);
         if (!vmm_mark_demand_page(user_pml4, vaddr, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
-            cleanup_user_space(user_pml4, mapped, mapped_count);
+            cleanup_user_space(user_pml4, mapped_out, mapped_count);
             return false;
         }
     }
 
     if (mapped_count >= MAX_MAPPED_USER_PAGES) {
-        cleanup_user_space(user_pml4, mapped, mapped_count);
+        cleanup_user_space(user_pml4, mapped_out, mapped_count);
         return false;
     }
+
     uint64_t top_stack_va = USER_STACK_BASE + ((USER_STACK_PAGES - 1ULL) * 0x1000ULL);
     uintptr_t top_stack_frame = pmm_alloc_frame();
     if (top_stack_frame == 0 ||
@@ -258,19 +257,82 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         if (top_stack_frame != 0) {
             pmm_free_frame(top_stack_frame);
         }
+        cleanup_user_space(user_pml4, mapped_out, mapped_count);
+        return false;
+    }
+
+    mapped_out[mapped_count].vaddr = top_stack_va;
+    mapped_out[mapped_count].paddr = top_stack_frame;
+    mapped_count++;
+
+    *pml4_out = user_pml4;
+    *mapped_count_out = mapped_count;
+    *entry_rip_out = ehdr->e_entry;
+    *entry_rsp_out = USER_STACK_BASE + (USER_STACK_PAGES * 0x1000ULL) - 16ULL;
+    return true;
+}
+
+bool elf64_build_process(
+    const uint8_t *image,
+    size_t image_size,
+    uint64_t ppid,
+    process_t **proc_out,
+    uint64_t *entry_rip_out,
+    uint64_t *entry_rsp_out
+) {
+    if (proc_out == NULL || entry_rip_out == NULL || entry_rsp_out == NULL) {
+        return false;
+    }
+
+    uintptr_t user_pml4 = 0;
+    mapped_user_page_t mapped[MAX_MAPPED_USER_PAGES];
+    size_t mapped_count = 0;
+    uint64_t rip = 0;
+    uint64_t rsp = 0;
+
+    if (!prepare_user_address_space(image, image_size, &user_pml4, mapped, &mapped_count, &rip, &rsp)) {
+        return false;
+    }
+
+    process_t *proc = proc_create(ppid, user_pml4);
+    if (proc == NULL) {
         cleanup_user_space(user_pml4, mapped, mapped_count);
         return false;
     }
-    mapped[mapped_count].vaddr = top_stack_va;
-    mapped[mapped_count].paddr = top_stack_frame;
-    mapped_count++;
 
-    uint64_t user_rsp = USER_STACK_BASE + (USER_STACK_PAGES * 0x1000ULL) - 16ULL;
+    if (mapped_count > PROC_MAX_PAGES) {
+        proc_destroy(proc);
+        return false;
+    }
+
+    for (size_t i = 0; i < mapped_count; ++i) {
+        proc->mapped[i].vaddr = mapped[i].vaddr;
+        proc->mapped[i].paddr = mapped[i].paddr;
+    }
+    proc->mapped_count = mapped_count;
+
+    *proc_out = proc;
+    *entry_rip_out = rip;
+    *entry_rsp_out = rsp;
+    return true;
+}
+
+bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_code_out)
+{
+    uintptr_t user_pml4 = 0;
+    mapped_user_page_t mapped[MAX_MAPPED_USER_PAGES];
+    size_t mapped_count = 0;
+    uint64_t entry_rip = 0;
+    uint64_t entry_rsp = 0;
+
+    if (!prepare_user_address_space(
+            image, image_size, &user_pml4, mapped, &mapped_count, &entry_rip, &entry_rsp)) {
+        return false;
+    }
+
     uint64_t exit_code = 0;
-
-    /* Switch CR3 into isolated per-process address space for Ring 3 execution */
     vmm_switch_pml4(user_pml4);
-    bool ok = usermode_exec_entry(ehdr->e_entry, user_rsp, &exit_code);
+    bool ok = usermode_exec_entry(entry_rip, entry_rsp, &exit_code);
     cleanup_user_space(user_pml4, mapped, mapped_count);
 
     if (exit_code_out != NULL) {

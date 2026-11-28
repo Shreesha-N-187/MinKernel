@@ -59,6 +59,7 @@ C_SRCS := \
 	src/mm/pmm.c \
 	src/mm/vmm.c \
 	src/mm/heap.c \
+	src/proc/proc.c \
 	src/sched/sched.c \
 	src/sync/sync.c \
 	src/fs/vfs.c \
