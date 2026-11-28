@@ -8,6 +8,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
 #include <kernel/proc/proc.h>
+#include <kernel/ipc/pipe.h>
 #include <kernel/sched/sched.h>
 #include <stddef.h>
 
@@ -322,6 +323,9 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
+            if (fd_table[fd].kind == PROC_FD_PIPE_READ) {
+                return (uint64_t)-1;
+            }
             size_t total_written = 0;
             uint8_t ktmp[512];
             while (total_written < len) {
@@ -332,11 +336,22 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 if (!copy_from_user_buf(ktmp, (uintptr_t)buf + total_written, chunk)) {
                     return (uint64_t)-1;
                 }
-                size_t put = vfs_write(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
-                fd_table[fd].offset += put;
-                total_written += put;
-                if (put < chunk) {
-                    break;
+                if (fd_table[fd].kind == PROC_FD_PIPE_WRITE) {
+                    int64_t put = pipe_write(fd_table[fd].pipe, ktmp, chunk);
+                    if (put < 0) {
+                        return (total_written > 0) ? (uint64_t)total_written : (uint64_t)-1;
+                    }
+                    total_written += (size_t)put;
+                    if ((size_t)put < chunk) {
+                        break;
+                    }
+                } else {
+                    size_t put = vfs_write(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
+                    fd_table[fd].offset += put;
+                    total_written += put;
+                    if (put < chunk) {
+                        break;
+                    }
                 }
             }
             return (uint64_t)total_written;
@@ -373,7 +388,9 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             for (int fd = PROC_FD_MIN_DYN; fd < PROC_MAX_FDS; ++fd) {
                 if (!fd_table[fd].in_use) {
                     fd_table[fd].in_use = true;
+                    fd_table[fd].kind = PROC_FD_VFS;
                     fd_table[fd].node = node;
+                    fd_table[fd].pipe = NULL;
                     fd_table[fd].offset = 0;
                     return (uint64_t)fd;
                 }
@@ -395,6 +412,9 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             if (!user_range_valid((uintptr_t)ubuf, len, true)) {
                 return (uint64_t)-1;
             }
+            if (fd_table[fd].kind == PROC_FD_PIPE_WRITE) {
+                return (uint64_t)-1;
+            }
             size_t total_read = 0;
             uint8_t ktmp[512];
             while (total_read < len) {
@@ -402,17 +422,32 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 if (chunk > sizeof(ktmp)) {
                     chunk = sizeof(ktmp);
                 }
-                size_t got = vfs_read(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
-                if (got == 0) {
-                    break;
-                }
-                if (!copy_to_user_buf((uintptr_t)(ubuf + total_read), ktmp, got)) {
-                    return (uint64_t)-1;
-                }
-                fd_table[fd].offset += got;
-                total_read += got;
-                if (got < chunk) {
-                    break;
+                if (fd_table[fd].kind == PROC_FD_PIPE_READ) {
+                    int64_t got = pipe_read(fd_table[fd].pipe, ktmp, chunk);
+                    if (got < 0) {
+                        return (uint64_t)-1;
+                    }
+                    if (got == 0) {
+                        break;
+                    }
+                    if (!copy_to_user_buf((uintptr_t)(ubuf + total_read), ktmp, (size_t)got)) {
+                        return (uint64_t)-1;
+                    }
+                    total_read += (size_t)got;
+                    break; /* Return immediately once pipe yields bytes */
+                } else {
+                    size_t got = vfs_read(fd_table[fd].node, fd_table[fd].offset, ktmp, chunk);
+                    if (got == 0) {
+                        break;
+                    }
+                    if (!copy_to_user_buf((uintptr_t)(ubuf + total_read), ktmp, got)) {
+                        return (uint64_t)-1;
+                    }
+                    fd_table[fd].offset += got;
+                    total_read += got;
+                    if (got < chunk) {
+                        break;
+                    }
                 }
             }
             return (uint64_t)total_read;
@@ -424,21 +459,80 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
+            if (fd_table[fd].pipe != NULL) {
+                if (fd_table[fd].kind == PROC_FD_PIPE_READ) {
+                    pipe_release_read(fd_table[fd].pipe);
+                } else if (fd_table[fd].kind == PROC_FD_PIPE_WRITE) {
+                    pipe_release_write(fd_table[fd].pipe);
+                }
+            }
             fd_table[fd].in_use = false;
+            fd_table[fd].kind = PROC_FD_NONE;
             fd_table[fd].node = NULL;
+            fd_table[fd].pipe = NULL;
             fd_table[fd].offset = 0;
             return 0;
         }
 
         case SYS_SEEK: {
             if (arg1 < (uint64_t)PROC_FD_MIN_DYN || arg1 >= (uint64_t)PROC_MAX_FDS ||
-                !fd_table[arg1].in_use) {
+                !fd_table[arg1].in_use || fd_table[arg1].kind != PROC_FD_VFS) {
                 return (uint64_t)-1;
             }
             size_t fd = (size_t)arg1;
             size_t off = (size_t)arg2;
             fd_table[fd].offset = off;
             return (uint64_t)off;
+        }
+
+        case SYS_PIPE: {
+            if (!user_range_valid((uintptr_t)arg1, sizeof(int32_t) * 2, true)) {
+                return (uint64_t)-1;
+            }
+            int rfd = -1;
+            int wfd = -1;
+            for (int fd = PROC_FD_MIN_DYN; fd < PROC_MAX_FDS; ++fd) {
+                if (!fd_table[fd].in_use) {
+                    if (rfd < 0) {
+                        rfd = fd;
+                    } else {
+                        wfd = fd;
+                        break;
+                    }
+                }
+            }
+            if (rfd < 0 || wfd < 0) {
+                return (uint64_t)-1;
+            }
+            pipe_t *p = pipe_create();
+            if (p == NULL) {
+                return (uint64_t)-1;
+            }
+            fd_table[rfd].in_use = true;
+            fd_table[rfd].kind = PROC_FD_PIPE_READ;
+            fd_table[rfd].node = NULL;
+            fd_table[rfd].pipe = p;
+            fd_table[rfd].offset = 0;
+
+            fd_table[wfd].in_use = true;
+            fd_table[wfd].kind = PROC_FD_PIPE_WRITE;
+            fd_table[wfd].node = NULL;
+            fd_table[wfd].pipe = p;
+            fd_table[wfd].offset = 0;
+
+            int32_t pair[2] = { (int32_t)rfd, (int32_t)wfd };
+            if (!copy_to_user_buf((uintptr_t)arg1, (const uint8_t *)pair, sizeof(pair))) {
+                fd_table[rfd].in_use = false;
+                fd_table[rfd].kind = PROC_FD_NONE;
+                fd_table[rfd].pipe = NULL;
+                fd_table[wfd].in_use = false;
+                fd_table[wfd].kind = PROC_FD_NONE;
+                fd_table[wfd].pipe = NULL;
+                pipe_release_read(p);
+                pipe_release_write(p);
+                return (uint64_t)-1;
+            }
+            return 0;
         }
 
         case SYS_SYSINFO: {

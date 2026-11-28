@@ -16,6 +16,7 @@
 #define SYS_SPAWN   10ULL
 #define SYS_WAIT    11ULL
 #define SYS_GETPID  12ULL
+#define SYS_PIPE    13ULL
 
 #define O_CREAT     0x1ULL
 
