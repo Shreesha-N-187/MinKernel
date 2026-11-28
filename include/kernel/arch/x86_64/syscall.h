@@ -9,6 +9,12 @@
 #define SYS_YIELD   3ULL
 #define SYS_EXIT    4ULL
 #define SYS_SYSINFO 5ULL
+#define SYS_OPEN    6ULL
+#define SYS_READ    7ULL
+#define SYS_CLOSE   8ULL
+#define SYS_SEEK    9ULL
+
+#define O_CREAT     0x1ULL
 
 typedef struct {
     uint64_t ticks;

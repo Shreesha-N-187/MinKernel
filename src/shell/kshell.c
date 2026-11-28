@@ -592,6 +592,165 @@ static void cmd_audit_test(void)
     }
 }
 
+static void cmd_fdtest(void)
+{
+    const char *path = "/m1_fd_check.txt";
+    const char *sample = "MinKernel M1 FD OK\n";
+    size_t sample_len = s_len(sample);
+
+    vfs_node_t *node = vfs_create(path);
+    if (node == NULL || vfs_write(node, 0, sample, sample_len) != sample_len) {
+        serial_puts("[fdtest] FAIL: could not seed test file in VFS.\n");
+        return;
+    }
+
+    size_t free_before = pmm_free_frame_count();
+
+    uintptr_t pml4 = vmm_create_user_pml4();
+    uintptr_t code_f = pmm_alloc_frame();
+    uintptr_t data_f = pmm_alloc_frame();
+    uintptr_t stk_f  = pmm_alloc_frame();
+    if (pml4 == 0 || code_f == 0 || data_f == 0 || stk_f == 0) {
+        if (code_f) pmm_free_frame(code_f);
+        if (data_f) pmm_free_frame(data_f);
+        if (stk_f)  pmm_free_frame(stk_f);
+        if (pml4)   vmm_destroy_user_pml4(pml4);
+        vfs_remove(path);
+        serial_puts("[fdtest] FAIL: frame allocation failed.\n");
+        return;
+    }
+
+    const uint64_t code_va = 0x0000000000400000ULL;
+    const uint64_t data_va = 0x0000000000600000ULL;
+    const uint64_t stk_va  = 0x0000000000800000ULL;
+
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, data_va, data_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_map_page(pml4, stk_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, data_va);
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(data_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        vfs_remove(path);
+        serial_puts("[fdtest] FAIL: mapping failed.\n");
+        return;
+    }
+
+    vmm_switch_pml4(pml4);
+
+    char *udata = (char *)(uintptr_t)data_va;
+    for (size_t i = 0; i < 4096; ++i) {
+        udata[i] = 0;
+    }
+    for (size_t i = 0; path[i] != '\0' && i < 63; ++i) {
+        udata[i] = path[i];
+    }
+
+    uint8_t *ucode = (uint8_t *)(uintptr_t)code_va;
+    for (size_t i = 0; i < 4096; ++i) {
+        ucode[i] = 0x90;
+    }
+
+    /* Ring 3 stub:
+     * fd = open(0x600000, 0)
+     * n  = read(fd, 0x600080, 32)
+     * write(1, 0x600080, n)
+     * seek(fd, 0)
+     * rc = close(fd)
+     * exit(rc + 55)   -> 55 iff close() returned 0
+     */
+    const uint8_t stub[] = {
+        0x48, 0xc7, 0xc0, 0x06, 0x00, 0x00, 0x00,  /* mov rax, 6 (SYS_OPEN) */
+        0x48, 0xc7, 0xc7, 0x00, 0x00, 0x60, 0x00,  /* mov rdi, 0x600000 */
+        0x48, 0x31, 0xf6,                          /* xor rsi, rsi */
+        0x0f, 0x05,                                /* syscall */
+        0x48, 0x89, 0xc3,                          /* mov rbx, rax */
+        0x48, 0xc7, 0xc0, 0x07, 0x00, 0x00, 0x00,  /* mov rax, 7 (SYS_READ) */
+        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
+        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,  /* mov rsi, 0x600080 */
+        0x48, 0xc7, 0xc2, 0x20, 0x00, 0x00, 0x00,  /* mov rdx, 32 */
+        0x0f, 0x05,                                /* syscall */
+        0x48, 0x89, 0xc2,                          /* mov rdx, rax */
+        0x48, 0xc7, 0xc0, 0x01, 0x00, 0x00, 0x00,  /* mov rax, 1 (SYS_WRITE) */
+        0x48, 0xc7, 0xc7, 0x01, 0x00, 0x00, 0x00,  /* mov rdi, 1 */
+        0x48, 0xc7, 0xc6, 0x80, 0x00, 0x60, 0x00,  /* mov rsi, 0x600080 */
+        0x0f, 0x05,                                /* syscall */
+        0x48, 0xc7, 0xc0, 0x09, 0x00, 0x00, 0x00,  /* mov rax, 9 (SYS_SEEK) */
+        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
+        0x48, 0x31, 0xf6,                          /* xor rsi, rsi */
+        0x0f, 0x05,                                /* syscall */
+        0x48, 0xc7, 0xc0, 0x08, 0x00, 0x00, 0x00,  /* mov rax, 8 (SYS_CLOSE) */
+        0x48, 0x89, 0xdf,                          /* mov rdi, rbx */
+        0x0f, 0x05,                                /* syscall */
+        0x48, 0x83, 0xc0, 0x37,                    /* add rax, 55 */
+        0x48, 0x89, 0xc7,                          /* mov rdi, rax */
+        0x48, 0xc7, 0xc0, 0x04, 0x00, 0x00, 0x00,  /* mov rax, 4 (SYS_EXIT) */
+        0x0f, 0x05                                 /* syscall */
+    };
+    for (size_t i = 0; i < sizeof(stub); ++i) {
+        ucode[i] = stub[i];
+    }
+
+    vmm_switch_pml4(vmm_kernel_pml4());
+    vmm_unmap_page(pml4, code_va);
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4, data_va);
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(data_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        vfs_remove(path);
+        serial_puts("[fdtest] FAIL: remap failed.\n");
+        return;
+    }
+
+    uint64_t exit_code = 0;
+    char read_back[32];
+    for (size_t i = 0; i < sizeof(read_back); ++i) {
+        read_back[i] = '\0';
+    }
+
+    vmm_switch_pml4(pml4);
+    bool ok = usermode_exec_entry(code_va, stk_va + 4096ULL - 16ULL, &exit_code);
+    const char *ubuf = (const char *)(uintptr_t)(data_va + 128ULL);
+    for (size_t i = 0; i < sample_len && i < sizeof(read_back) - 1; ++i) {
+        read_back[i] = ubuf[i];
+    }
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, data_va);
+    vmm_unmap_page(pml4, stk_va);
+    pmm_free_frame(code_f);
+    pmm_free_frame(data_f);
+    pmm_free_frame(stk_f);
+    vmm_destroy_user_pml4(pml4);
+    vfs_remove(path);
+
+    size_t free_after = pmm_free_frame_count();
+    size_t leaked = (free_before > free_after) ? (free_before - free_after) : 0;
+    bool content_ok = s_eq(read_back, sample);
+
+    if (!ok || exit_code != 55ULL || !content_ok || leaked != 0) {
+        serial_puts("[fdtest] FAIL: ok=");
+        put_dec(ok ? 1ULL : 0ULL);
+        serial_puts(" exit=");
+        put_dec(exit_code);
+        serial_puts(" content_ok=");
+        put_dec(content_ok ? 1ULL : 0ULL);
+        serial_puts(" leaked=");
+        put_dec(leaked);
+        serial_puts("\n");
+        return;
+    }
+
+    serial_puts("[fdtest] PASS: per-process FD table and SYS_OPEN/SYS_READ/SYS_SEEK/SYS_CLOSE verified (0 leaked frames).\n");
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -806,6 +965,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "fdtest")) {
+        cmd_fdtest();
     } else if (s_eq(line, "audittest")) {
         cmd_audit_test();
     } else if (s_eq(line, "baduser")) {

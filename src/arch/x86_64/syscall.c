@@ -2,6 +2,7 @@
 #include <kernel/arch/x86_64/lapic.h>
 #include <kernel/arch/x86_64/syscall.h>
 #include <kernel/drivers/serial.h>
+#include <kernel/fs/vfs.h>
 #include <kernel/mm/heap.h>
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
@@ -29,18 +30,16 @@ static volatile uint64_t last_user_exit_code = 0;
 static volatile bool user_exited = false;
 static volatile bool in_usermode = false;
 
-static inline uint64_t rdmsr(uint32_t msr)
-{
-    uint32_t low = 0;
-    uint32_t high = 0;
-    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
-    return ((uint64_t)high << 32) | low;
-}
+#define MAX_USER_FDS 16
+#define FD_MIN_DYNAMIC 3
 
-static inline void wrmsr(uint32_t msr, uint64_t val)
-{
-    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
-}
+typedef struct {
+    bool in_use;
+    vfs_node_t *node;
+    size_t offset;
+} user_fd_entry_t;
+
+static user_fd_entry_t proc_fd_table[MAX_USER_FDS];
 
 static inline uintptr_t read_active_cr3(void)
 {
@@ -60,6 +59,50 @@ static bool user_range_valid(uintptr_t addr, size_t len, bool require_write)
 
     uintptr_t cr3 = read_active_cr3() & VMM_ADDR_MASK;
     return vmm_range_accessible(cr3, addr, len, require_write);
+}
+
+static void fd_table_reset(void)
+{
+    for (int i = 0; i < MAX_USER_FDS; ++i) {
+        proc_fd_table[i].in_use = false;
+        proc_fd_table[i].node = NULL;
+        proc_fd_table[i].offset = 0;
+    }
+}
+
+static bool copy_user_cstr(uintptr_t uaddr, char *out, size_t max_len)
+{
+    if (out == NULL || max_len < 2 || !user_range_valid(uaddr, 1, false)) {
+        return false;
+    }
+    uintptr_t cr3 = read_active_cr3() & VMM_ADDR_MASK;
+    for (size_t i = 0; i < max_len; ++i) {
+        uintptr_t cur = uaddr + i;
+        if (cur >= USER_ADDR_MAX || !vmm_range_accessible(cr3, cur, 1, false)) {
+            return false;
+        }
+        char c = *(const char *)cur;
+        out[i] = c;
+        if (c == '\0') {
+            return i > 0;
+        }
+    }
+    return false;
+}
+
+static bool copy_to_user_buf(uintptr_t uaddr, const uint8_t *src, size_t len)
+{
+    if (len == 0) {
+        return true;
+    }
+    if (!user_range_valid(uaddr, len, true)) {
+        return false;
+    }
+    uint8_t *dst = (uint8_t *)uaddr;
+    for (size_t i = 0; i < len; ++i) {
+        dst[i] = src[i];
+    }
+    return true;
 }
 
 __attribute__((noreturn))
@@ -103,6 +146,19 @@ void usermode_abort_from_fault(uint64_t vector)
     }
 }
 
+static inline uint64_t rdmsr(uint32_t msr)
+{
+    uint32_t low = 0;
+    uint32_t high = 0;
+    __asm__ volatile ("rdmsr" : "=a"(low), "=d"(high) : "c"(msr));
+    return ((uint64_t)high << 32) | low;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t val)
+{
+    __asm__ volatile ("wrmsr" : : "c"(msr), "a"((uint32_t)val), "d"((uint32_t)(val >> 32)));
+}
+
 void syscall_init(void)
 {
     uint64_t efer = rdmsr(IA32_EFER_MSR);
@@ -143,7 +199,89 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             return 0;
 
         case SYS_EXIT:
+            fd_table_reset();
             unwind_to_kernel_caller(arg1);
+
+        case SYS_OPEN: {
+            char path_buf[VFS_NAME_MAX * 2];
+            if (!copy_user_cstr((uintptr_t)arg1, path_buf, sizeof(path_buf))) {
+                return (uint64_t)-1;
+            }
+            uint64_t flags = arg2;
+            vfs_node_t *node = vfs_lookup(path_buf);
+            if (node == NULL && (flags & O_CREAT) != 0) {
+                node = vfs_create(path_buf);
+            }
+            if (node == NULL || node->type != VFS_FILE) {
+                return (uint64_t)-1;
+            }
+            for (int fd = FD_MIN_DYNAMIC; fd < MAX_USER_FDS; ++fd) {
+                if (!proc_fd_table[fd].in_use) {
+                    proc_fd_table[fd].in_use = true;
+                    proc_fd_table[fd].node = node;
+                    proc_fd_table[fd].offset = 0;
+                    return (uint64_t)fd;
+                }
+            }
+            return (uint64_t)-1;
+        }
+
+        case SYS_READ: {
+            int fd = (int)arg1;
+            uint64_t ubuf = arg2;
+            size_t len = (size_t)arg3;
+            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+                return (uint64_t)-1;
+            }
+            if (len == 0) {
+                return 0;
+            }
+            if (!user_range_valid((uintptr_t)ubuf, len, true)) {
+                return (uint64_t)-1;
+            }
+            size_t total_read = 0;
+            uint8_t ktmp[512];
+            while (total_read < len) {
+                size_t chunk = len - total_read;
+                if (chunk > sizeof(ktmp)) {
+                    chunk = sizeof(ktmp);
+                }
+                size_t got = vfs_read(proc_fd_table[fd].node, proc_fd_table[fd].offset, ktmp, chunk);
+                if (got == 0) {
+                    break;
+                }
+                if (!copy_to_user_buf((uintptr_t)(ubuf + total_read), ktmp, got)) {
+                    return (uint64_t)-1;
+                }
+                proc_fd_table[fd].offset += got;
+                total_read += got;
+                if (got < chunk) {
+                    break;
+                }
+            }
+            return (uint64_t)total_read;
+        }
+
+        case SYS_CLOSE: {
+            int fd = (int)arg1;
+            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+                return (uint64_t)-1;
+            }
+            proc_fd_table[fd].in_use = false;
+            proc_fd_table[fd].node = NULL;
+            proc_fd_table[fd].offset = 0;
+            return 0;
+        }
+
+        case SYS_SEEK: {
+            int fd = (int)arg1;
+            size_t off = (size_t)arg2;
+            if (fd < FD_MIN_DYNAMIC || fd >= MAX_USER_FDS || !proc_fd_table[fd].in_use) {
+                return (uint64_t)-1;
+            }
+            proc_fd_table[fd].offset = off;
+            return (uint64_t)off;
+        }
 
         case SYS_SYSINFO: {
             k_sysinfo_t *info = (k_sysinfo_t *)(uintptr_t)arg1;
@@ -195,12 +333,14 @@ bool usermode_exec_entry(uint64_t user_rip, uint64_t user_rsp, uint64_t *exit_co
     syscall_kernel_rsp = kstack_top;
     tss_set_rsp0(kstack_top);
 
+    fd_table_reset();
     user_exited = false;
     last_user_exit_code = 0;
     in_usermode = true;
 
     launch_and_capture_ring3(user_rip, user_rsp);
     in_usermode = false;
+    fd_table_reset();
 
     kfree(kstack);
     if (exit_code_out != NULL) {
