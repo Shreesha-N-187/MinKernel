@@ -86,8 +86,22 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         return false;
     }
 
-    if (ehdr->e_phoff + (uint64_t)ehdr->e_phnum * sizeof(elf64_phdr_t) > image_size) {
+    const uint64_t user_va_limit = 0x0000800000000000ULL;
+    if (ehdr->e_entry < 0x1000ULL || ehdr->e_entry >= user_va_limit) {
         return false;
+    }
+
+    if (ehdr->e_phnum > 0) {
+        if (ehdr->e_phentsize != sizeof(elf64_phdr_t)) {
+            return false;
+        }
+        if ((uint64_t)ehdr->e_phnum > UINT64_MAX / sizeof(elf64_phdr_t)) {
+            return false;
+        }
+        uint64_t ph_bytes = (uint64_t)ehdr->e_phnum * sizeof(elf64_phdr_t);
+        if (ehdr->e_phoff > (uint64_t)image_size || ph_bytes > (uint64_t)image_size - ehdr->e_phoff) {
+            return false;
+        }
     }
 
     /* Create an isolated per-process PML4 address space */
@@ -108,21 +122,23 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         }
 
         if (ph->p_filesz > ph->p_memsz ||
-            ph->p_offset + ph->p_filesz > image_size ||
+            ph->p_offset > (uint64_t)image_size ||
+            ph->p_filesz > (uint64_t)image_size - ph->p_offset ||
             ph->p_vaddr < 0x1000ULL ||
-            (ph->p_vaddr + ph->p_memsz) >= 0x0000800000000000ULL) {
+            ph->p_vaddr >= user_va_limit ||
+            ph->p_memsz > user_va_limit - ph->p_vaddr) {
             cleanup_user_space(user_pml4, mapped, mapped_count);
             return false;
         }
 
         uint64_t seg_start = ph->p_vaddr & ~0xFFFULL;
-        uint64_t seg_end = (ph->p_vaddr + ph->p_memsz + 0xFFFULL) & ~0xFFFULL;
+        uint64_t seg_end_raw = ph->p_vaddr + ph->p_memsz;
+        uint64_t seg_end = (seg_end_raw + 0xFFFULL) & ~0xFFFULL;
 
         uint64_t final_flags = VMM_PRESENT | VMM_USER;
         if ((ph->p_flags & PF_W) != 0) {
-            final_flags |= VMM_WRITABLE;
-        }
-        if ((ph->p_flags & PF_X) == 0) {
+            final_flags |= VMM_WRITABLE | VMM_NO_EXECUTE;
+        } else if ((ph->p_flags & PF_X) == 0) {
             final_flags |= VMM_NO_EXECUTE;
         }
 

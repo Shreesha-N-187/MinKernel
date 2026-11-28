@@ -18,6 +18,8 @@ typedef struct kthread {
     uint64_t tid;
     kthread_state_t state;
     bool is_idle;
+    bool joining;
+    bool joined;
     uint64_t rsp;
     void *stack_base;
     size_t stack_size;

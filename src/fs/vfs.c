@@ -94,11 +94,17 @@ static vfs_node_t *lookup_locked(const char *path)
 
         char component[VFS_NAME_MAX];
         size_t c = 0;
+        bool too_long = false;
         while (path[i] != '\0' && path[i] != '/') {
             if (c + 1 < VFS_NAME_MAX) {
                 component[c++] = path[i];
+            } else {
+                too_long = true;
             }
             i++;
+        }
+        if (too_long) {
+            return NULL;
         }
         component[c] = '\0';
 
@@ -159,6 +165,9 @@ static vfs_node_t *create_entry_locked(const char *path, vfs_node_type_t type)
     }
     kmemcpy(name, path + last_slash + 1, name_len);
     name[name_len] = '\0';
+    if (kstreq(name, ".") || kstreq(name, "..")) {
+        return NULL;
+    }
 
     vfs_node_t *parent = lookup_locked(parent_path);
     if (parent == NULL || parent->type != VFS_DIRECTORY) {
@@ -286,6 +295,10 @@ size_t vfs_write(vfs_node_t *node, size_t offset, const void *buf, size_t len)
     if (end_pos > node->capacity) {
         size_t new_cap = (node->capacity == 0) ? 64 : node->capacity;
         while (new_cap < end_pos) {
+            if (new_cap > ((size_t)-1) / 2) {
+                new_cap = end_pos;
+                break;
+            }
             new_cap *= 2;
         }
 
@@ -302,6 +315,12 @@ size_t vfs_write(vfs_node_t *node, size_t offset, const void *buf, size_t len)
 
         node->data = new_data;
         node->capacity = new_cap;
+    }
+
+    if (offset > node->size && node->data != NULL) {
+        for (size_t z = node->size; z < offset; ++z) {
+            node->data[z] = 0;
+        }
     }
 
     kmemcpy(node->data + offset, buf, len);

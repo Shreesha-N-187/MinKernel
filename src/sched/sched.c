@@ -180,33 +180,73 @@ void sched_yield(void)
     irq_restore(flags);
 }
 
+static bool thread_present_locked(const kthread_t *target)
+{
+    if (current_thread == NULL || target == NULL) {
+        return false;
+    }
+    kthread_t *iter = current_thread;
+    do {
+        if (iter == target) {
+            return true;
+        }
+        iter = iter->next;
+    } while (iter != current_thread);
+    return false;
+}
+
 void sched_on_tick(void)
 {
-    if (!sched_active) {
+    if (!sched_active || current_thread == NULL) {
         return;
     }
+    uint64_t flags = irq_save_disable();
     schedule_locked();
+    irq_restore(flags);
 }
 
 void kthread_join(kthread_t *thread)
 {
-    if (!sched_active || thread == NULL || thread == current_thread || thread->is_idle) {
+    if (!sched_active || current_thread == NULL || thread == NULL || thread == current_thread) {
         return;
     }
 
-    while (thread->state != KTHREAD_DEAD) {
+    uint64_t flags = irq_save_disable();
+    if (!thread_present_locked(thread) || thread->is_idle || thread->joining || thread->joined) {
+        irq_restore(flags);
+        return;
+    }
+    thread->joining = true;
+    irq_restore(flags);
+
+    for (;;) {
+        flags = irq_save_disable();
+        bool still_present = thread_present_locked(thread);
+        bool done = still_present && (thread->state == KTHREAD_DEAD) && (current_thread != thread);
+        irq_restore(flags);
+
+        if (!still_present) {
+            return;
+        }
+        if (done) {
+            break;
+        }
         sched_yield();
     }
 
-    uint64_t flags = irq_save_disable();
+    flags = irq_save_disable();
     kthread_t *prev = current_thread;
     kthread_t *curr = prev->next;
-    bool found = false;
+    void *stack = NULL;
+    kthread_t *target_tcb = NULL;
 
     while (curr != current_thread) {
         if (curr == thread) {
             prev->next = curr->next;
-            found = true;
+            curr->joined = true;
+            curr->joining = false;
+            stack = curr->stack_base;
+            target_tcb = curr;
             break;
         }
         prev = curr;
@@ -214,9 +254,9 @@ void kthread_join(kthread_t *thread)
     }
     irq_restore(flags);
 
-    if (found) {
-        kfree(thread->stack_base);
-        kfree(thread);
+    if (target_tcb != NULL) {
+        kfree(stack);
+        kfree(target_tcb);
     }
 }
 
@@ -234,7 +274,11 @@ size_t sched_reap(void)
 
     while (curr != current_thread) {
         kthread_t *next = curr->next;
-        if (!curr->is_idle && curr->state == KTHREAD_DEAD) {
+        if (!curr->is_idle &&
+            !curr->joining &&
+            !curr->joined &&
+            curr != current_thread &&
+            curr->state == KTHREAD_DEAD) {
             prev->next = next;
             void *stack = curr->stack_base;
             kthread_t *dead_tcb = curr;

@@ -49,29 +49,17 @@ static inline uintptr_t read_active_cr3(void)
     return cr3;
 }
 
-static bool user_range_valid(uintptr_t addr, size_t len)
+static bool user_range_valid(uintptr_t addr, size_t len, bool require_write)
 {
-    if (addr == 0 || addr < 0x1000ULL || len == 0 || len > 4096ULL) {
+    if (addr == 0 || addr < 0x1000ULL || len == 0) {
         return false;
     }
-    if (addr > USER_ADDR_MAX || len > (USER_ADDR_MAX - addr)) {
+    if (addr >= USER_ADDR_MAX || (uint64_t)len > (USER_ADDR_MAX - (uint64_t)addr)) {
         return false;
     }
 
-    uintptr_t cr3 = read_active_cr3();
-    uintptr_t start_page = addr & ~(PAGE_SIZE - 1ULL);
-    uintptr_t end_addr = addr + len - 1ULL;
-    uintptr_t end_page = end_addr & ~(PAGE_SIZE - 1ULL);
-
-    for (uintptr_t page = start_page; page <= end_page; page += PAGE_SIZE) {
-        if (vmm_virt_to_phys(cr3, page) == 0) {
-            return false;
-        }
-        if (page == end_page) {
-            break;
-        }
-    }
-    return true;
+    uintptr_t cr3 = read_active_cr3() & VMM_ADDR_MASK;
+    return vmm_range_accessible(cr3, addr, len, require_write);
 }
 
 __attribute__((noreturn))
@@ -135,7 +123,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
             int fd = (int)arg1;
             const char *buf = (const char *)(uintptr_t)arg2;
             size_t len = (size_t)arg3;
-            if ((fd != 1 && fd != 2) || !user_range_valid((uintptr_t)buf, len)) {
+            if ((fd != 1 && fd != 2) || !user_range_valid((uintptr_t)buf, len, false)) {
                 return (uint64_t)-1;
             }
             for (size_t i = 0; i < len; ++i) {
@@ -159,7 +147,7 @@ uint64_t syscall_dispatch(uint64_t num, uint64_t arg1, uint64_t arg2, uint64_t a
 
         case SYS_SYSINFO: {
             k_sysinfo_t *info = (k_sysinfo_t *)(uintptr_t)arg1;
-            if (!user_range_valid((uintptr_t)info, sizeof(k_sysinfo_t))) {
+            if (!user_range_valid((uintptr_t)info, sizeof(k_sysinfo_t), true)) {
                 return (uint64_t)-1;
             }
             info->ticks = lapic_timer_ticks();

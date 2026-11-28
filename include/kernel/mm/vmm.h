@@ -2,6 +2,7 @@
 #define MIN_KERNEL_MM_VMM_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <limine.h>
 
@@ -30,5 +31,6 @@ void vmm_destroy_user_pml4(uintptr_t user_pml4_phys);
 bool vmm_map_page(uintptr_t pml4_phys, uintptr_t virt, uintptr_t phys, uint64_t flags);
 uintptr_t vmm_unmap_page(uintptr_t pml4_phys, uintptr_t virt);
 uintptr_t vmm_virt_to_phys(uintptr_t pml4_phys, uintptr_t virt);
+bool vmm_range_accessible(uintptr_t pml4_phys, uintptr_t virt, size_t len, bool require_write);
 
 #endif

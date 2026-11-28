@@ -1,4 +1,5 @@
 #include <kernel/arch/x86_64/lapic.h>
+#include <kernel/arch/x86_64/gdt.h>
 #include <kernel/arch/x86_64/syscall.h>
 #include <kernel/exec/elf.h>
 #include <kernel/drivers/serial.h>
@@ -335,6 +336,262 @@ static void cmd_baduser(void)
     }
 }
 
+
+__attribute__((naked))
+static void audit_ring3_ptr_probe(void)
+{
+    __asm__ volatile (
+        /* 1. SYS_SYSINFO (5) with read-only user buffer at 0x0000000000600000 -> must return -1 */
+        "mov $5, %rax\n\t"
+        "mov $0x0000000000600000, %rdi\n\t"
+        "syscall\n\t"
+        "cmp $-1, %rax\n\t"
+        "jne .Lfail\n\t"
+        /* 2. SYS_WRITE (1) with kernel pointer 0xFFFFFFFF80000000 -> must return -1 */
+        "mov $1, %rax\n\t"
+        "mov $1, %rdi\n\t"
+        "mov $0xFFFFFFFF80000000, %rsi\n\t"
+        "mov $8, %rdx\n\t"
+        "syscall\n\t"
+        "cmp $-1, %rax\n\t"
+        "jne .Lfail\n\t"
+        /* 3. Exit cleanly with status 77 */
+        "mov $4, %rax\n\t"
+        "mov $77, %rdi\n\t"
+        "syscall\n\t"
+        ".Lfail:\n\t"
+        "mov $4, %rax\n\t"
+        "mov $99, %rdi\n\t"
+        "syscall\n\t"
+    );
+}
+
+static void audit_ring3_ptr_probe_end(void) {}
+
+static bool test_malformed_elf_cases(void)
+{
+    uint8_t tiny[16] = {0x7F, 'E', 'L', 'F'};
+    uint64_t code = 0;
+    if (elf64_exec_buffer(tiny, sizeof(tiny), &code)) {
+        return false;
+    }
+
+    /* Craft minimal valid ELF64 header with 1 PT_LOAD phdr wrapping p_vaddr + p_memsz */
+    struct __attribute__((packed)) {
+        uint8_t e_ident[16];
+        uint16_t e_type;
+        uint16_t e_machine;
+        uint32_t e_version;
+        uint64_t e_entry;
+        uint64_t e_phoff;
+        uint64_t e_shoff;
+        uint32_t e_flags;
+        uint16_t e_ehsize;
+        uint16_t e_phentsize;
+        uint16_t e_phnum;
+        uint16_t e_shentsize;
+        uint16_t e_shnum;
+        uint16_t e_shstrndx;
+        uint32_t p_type;
+        uint32_t p_flags;
+        uint64_t p_offset;
+        uint64_t p_vaddr;
+        uint64_t p_paddr;
+        uint64_t p_filesz;
+        uint64_t p_memsz;
+        uint64_t p_align;
+    } img;
+
+    uint8_t *raw = (uint8_t *)&img;
+    for (size_t i = 0; i < sizeof(img); ++i) {
+        raw[i] = 0;
+    }
+    img.e_ident[0] = 0x7F;
+    img.e_ident[1] = 'E';
+    img.e_ident[2] = 'L';
+    img.e_ident[3] = 'F';
+    img.e_ident[4] = 2;
+    img.e_ident[5] = 1;
+    img.e_type = 2;
+    img.e_machine = 62;
+    img.e_version = 1;
+    img.e_entry = 0x0000000000400000ULL;
+    img.e_phoff = 64;
+    img.e_ehsize = 64;
+    img.e_phentsize = 56;
+    img.e_phnum = 1;
+    img.p_type = 1;
+    img.p_flags = 5;
+    img.p_offset = 0;
+    img.p_vaddr = 0x00007FFFFFFFFFF0ULL;
+    img.p_filesz = 0;
+    img.p_memsz = 0x20ULL;
+
+    if (elf64_exec_buffer(raw, sizeof(raw), &code)) {
+        return false;
+    }
+
+    img.p_vaddr = 0x0000000000400000ULL;
+    img.p_memsz = 0x1000ULL;
+    img.e_entry = 0x0000800000000000ULL;
+    if (elf64_exec_buffer(raw, sizeof(raw), &code)) {
+        return false;
+    }
+
+    return true;
+}
+
+static bool test_syscall_ptr_cases(void)
+{
+    uintptr_t pml4 = vmm_create_user_pml4();
+    if (pml4 == 0) {
+        return false;
+    }
+
+    uintptr_t code_va = 0x0000000000400000ULL;
+    uintptr_t ro_va   = 0x0000000000600000ULL;
+    uintptr_t stk_va  = 0x0000000000800000ULL;
+
+    uintptr_t code_f = pmm_alloc_frame();
+    uintptr_t ro_f   = pmm_alloc_frame();
+    uintptr_t stk_f  = pmm_alloc_frame();
+    if (code_f == 0 || ro_f == 0 || stk_f == 0) {
+        if (code_f) pmm_free_frame(code_f);
+        if (ro_f) pmm_free_frame(ro_f);
+        if (stk_f) pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, ro_va, ro_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_map_page(pml4, stk_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_switch_pml4(vmm_kernel_pml4());
+        vmm_destroy_user_pml4(pml4);
+        pmm_free_frame(code_f);
+        pmm_free_frame(ro_f);
+        pmm_free_frame(stk_f);
+        return false;
+    }
+
+    vmm_switch_pml4(pml4);
+    uint8_t *dst = (uint8_t *)(uintptr_t)code_va;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)audit_ring3_ptr_probe;
+    size_t len = (size_t)((uintptr_t)audit_ring3_ptr_probe_end - (uintptr_t)audit_ring3_ptr_probe);
+    if (len > 512) len = 512;
+    for (size_t i = 0; i < 4096; ++i) dst[i] = 0x90;
+    for (size_t i = 0; i < len; ++i) dst[i] = src[i];
+    uint8_t *ro_bytes = (uint8_t *)(uintptr_t)ro_va;
+    for (size_t i = 0; i < 128; ++i) ro_bytes[i] = 0xAA;
+
+    vmm_switch_pml4(vmm_kernel_pml4());
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, ro_va);
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER) ||
+        !vmm_map_page(pml4, ro_va, ro_f, VMM_PRESENT | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_destroy_user_pml4(pml4);
+        pmm_free_frame(code_f);
+        pmm_free_frame(ro_f);
+        pmm_free_frame(stk_f);
+        return false;
+    }
+
+    uint64_t exit_code = 0;
+    vmm_switch_pml4(pml4);
+    bool ok = usermode_exec_entry(code_va, stk_va + 4096ULL - 16ULL, &exit_code);
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, ro_va);
+    vmm_unmap_page(pml4, stk_va);
+    vmm_destroy_user_pml4(pml4);
+    pmm_free_frame(code_f);
+    pmm_free_frame(ro_f);
+    pmm_free_frame(stk_f);
+
+    return ok && (exit_code == 77ULL);
+}
+
+static bool test_vfs_edge_cases(void)
+{
+    /* Long component (>= VFS_NAME_MAX=64) must be rejected */
+    char long_path[80];
+    long_path[0] = '/';
+    for (int i = 1; i <= 65; ++i) {
+        long_path[i] = 'a';
+    }
+    long_path[66] = '\0';
+    if (vfs_create(long_path) != NULL || vfs_lookup(long_path) != NULL) {
+        return false;
+    }
+
+    /* Non-empty directory removal & . / .. creation checks */
+    vfs_node_t *dir = vfs_mkdir("/audit_dir");
+    if (dir == NULL) {
+        return false;
+    }
+    if (vfs_create("/audit_dir/.") != NULL || vfs_mkdir("/audit_dir/..") != NULL) {
+        vfs_remove("/audit_dir");
+        return false;
+    }
+    vfs_node_t *f = vfs_create("/audit_dir/hole");
+    if (f == NULL) {
+        vfs_remove("/audit_dir");
+        return false;
+    }
+    if (vfs_remove("/audit_dir")) {
+        return false;
+    }
+
+    /* Sparse write gap zeroing check */
+    if (vfs_write(f, 0, "ABCD", 4) != 4 || vfs_write(f, 12, "XY", 2) != 2) {
+        vfs_remove("/audit_dir/hole");
+        vfs_remove("/audit_dir");
+        return false;
+    }
+    uint8_t check[14];
+    if (vfs_read(f, 0, check, sizeof(check)) != sizeof(check)) {
+        vfs_remove("/audit_dir/hole");
+        vfs_remove("/audit_dir");
+        return false;
+    }
+    for (size_t i = 4; i < 12; ++i) {
+        if (check[i] != 0) {
+            vfs_remove("/audit_dir/hole");
+            vfs_remove("/audit_dir");
+            return false;
+        }
+    }
+
+    bool removed_file = vfs_remove("/audit_dir/hole");
+    bool removed_dir = vfs_remove("/audit_dir");
+    return removed_file && removed_dir;
+}
+
+static void cmd_audit_test(void)
+{
+    uint64_t base_free = pmm_free_frame_count();
+    bool elf_ok = test_malformed_elf_cases();
+    bool ptr_ok = test_syscall_ptr_cases();
+    bool vfs_ok = test_vfs_edge_cases();
+    uint64_t after_free = pmm_free_frame_count();
+    bool frames_ok = (after_free >= base_free);
+
+    if (elf_ok && ptr_ok && vfs_ok && frames_ok) {
+        serial_puts("[audittest] PASS: malformed ELF, RO/kernel syscall ptrs, and VFS edge cases verified (0 leaked frames).\n");
+    } else {
+        serial_puts("[audittest] FAIL: elf=");
+        serial_puts(elf_ok ? "ok" : "err");
+        serial_puts(" ptr=");
+        serial_puts(ptr_ok ? "ok" : "err");
+        serial_puts(" vfs=");
+        serial_puts(vfs_ok ? "ok" : "err");
+        serial_puts(" frames=");
+        serial_puts(frames_ok ? "ok" : "err");
+        serial_puts("\n");
+    }
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -549,6 +806,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "audittest")) {
+        cmd_audit_test();
     } else if (s_eq(line, "baduser")) {
         cmd_baduser();
     } else if (s_eq(line, "ring3")) {

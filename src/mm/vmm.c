@@ -1,6 +1,7 @@
 #include <kernel/mm/pmm.h>
 #include <kernel/mm/vmm.h>
 #include <stddef.h>
+#include <stdint.h>
 
 extern char __requests_start[];
 extern char __requests_end[];
@@ -343,4 +344,70 @@ void vmm_destroy_user_pml4(uintptr_t user_pml4_phys)
     }
 
     pmm_free_frame(user_pml4_phys);
+}
+
+static bool page_has_user_perms(uintptr_t pml4_phys, uintptr_t page_virt, bool require_write)
+{
+    if (pml4_phys == 0 || g_hhdm_offset == 0) {
+        return false;
+    }
+
+    uint64_t req_flags = VMM_PRESENT | VMM_USER | (require_write ? VMM_WRITABLE : 0ULL);
+    size_t pml4_idx = (page_virt >> 39) & 0x1FFULL;
+    size_t pdpt_idx = (page_virt >> 30) & 0x1FFULL;
+    size_t pd_idx   = (page_virt >> 21) & 0x1FFULL;
+    size_t pt_idx   = (page_virt >> 12) & 0x1FFULL;
+
+    uint64_t *pml4 = phys_to_table(pml4_phys);
+    uint64_t pml4e = pml4[pml4_idx];
+    if ((pml4e & (VMM_PRESENT | VMM_USER)) != (VMM_PRESENT | VMM_USER)) {
+        return false;
+    }
+
+    uint64_t *pdpt = phys_to_table((uintptr_t)(pml4e & VMM_ADDR_MASK));
+    uint64_t pdpte = pdpt[pdpt_idx];
+    if ((pdpte & (VMM_PRESENT | VMM_USER)) != (VMM_PRESENT | VMM_USER)) {
+        return false;
+    }
+    if ((pdpte & VMM_HUGE_PAGE) != 0) {
+        return (pdpte & req_flags) == req_flags;
+    }
+
+    uint64_t *pd = phys_to_table((uintptr_t)(pdpte & VMM_ADDR_MASK));
+    uint64_t pde = pd[pd_idx];
+    if ((pde & (VMM_PRESENT | VMM_USER)) != (VMM_PRESENT | VMM_USER)) {
+        return false;
+    }
+    if ((pde & VMM_HUGE_PAGE) != 0) {
+        return (pde & req_flags) == req_flags;
+    }
+
+    uint64_t *pt = phys_to_table((uintptr_t)(pde & VMM_ADDR_MASK));
+    uint64_t pte = pt[pt_idx];
+    return (pte & req_flags) == req_flags;
+}
+
+bool vmm_range_accessible(uintptr_t pml4_phys, uintptr_t virt, size_t len, bool require_write)
+{
+    if (len == 0 || virt < PAGE_SIZE || virt >= 0x0000800000000000ULL) {
+        return false;
+    }
+    uint64_t max_len = 0x0000800000000000ULL - (uint64_t)virt;
+    if ((uint64_t)len > max_len) {
+        return false;
+    }
+
+    uintptr_t start_page = (uintptr_t)align_down((uint64_t)virt, PAGE_SIZE);
+    uintptr_t end_addr = virt + (uintptr_t)len - 1ULL;
+    uintptr_t end_page = (uintptr_t)align_down((uint64_t)end_addr, PAGE_SIZE);
+
+    for (uintptr_t page = start_page; page <= end_page; page += PAGE_SIZE) {
+        if (!page_has_user_perms(pml4_phys, page, require_write)) {
+            return false;
+        }
+        if (page == end_page) {
+            break;
+        }
+    }
+    return true;
 }
