@@ -11,21 +11,43 @@ typedef struct HeapBlockHeader {
     bool is_free;
     struct HeapBlockHeader *prev;
     struct HeapBlockHeader *next;
+    uint64_t reserved;
 } HeapBlockHeader;
+
+_Static_assert(sizeof(HeapBlockHeader) % HEAP_ALIGN == 0,
+               "HeapBlockHeader must preserve 16-byte payload alignment");
 
 static HeapBlockHeader *heap_head = NULL;
 static uintptr_t heap_break = 0;
 static size_t total_mapped = 0;
+
+static inline uint64_t heap_irq_save(void)
+{
+    uint64_t rflags = 0;
+    __asm__ volatile ("pushfq; pop %0; cli" : "=r"(rflags) : : "memory");
+    return rflags;
+}
+
+static inline void heap_irq_restore(uint64_t rflags)
+{
+    if ((rflags & (1ULL << 9)) != 0) {
+        __asm__ volatile ("sti" : : : "memory");
+    }
+}
 
 static inline size_t align_up_size(size_t val, size_t align)
 {
     return (val + align - 1ULL) & ~(align - 1ULL);
 }
 
-static bool heap_expand(size_t min_bytes)
+static bool heap_expand_locked(size_t min_bytes)
 {
     uintptr_t pml4 = vmm_kernel_pml4();
     if (pml4 == 0) {
+        return false;
+    }
+
+    if (min_bytes > ((size_t)-1) - sizeof(HeapBlockHeader) - PAGE_SIZE) {
         return false;
     }
 
@@ -33,18 +55,23 @@ static bool heap_expand(size_t min_bytes)
     size_t pages = needed / PAGE_SIZE;
 
     uintptr_t region_start = heap_break;
+    size_t mapped_pages = 0;
+
     for (size_t i = 0; i < pages; ++i) {
         uintptr_t phys = pmm_alloc_frame();
         if (phys == 0) {
-            return false;
+            goto rollback;
         }
-        if (!vmm_map_page(pml4, heap_break, phys, VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
+        uintptr_t va = region_start + (i * PAGE_SIZE);
+        if (!vmm_map_page(pml4, va, phys, VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
             pmm_free_frame(phys);
-            return false;
+            goto rollback;
         }
-        heap_break += PAGE_SIZE;
-        total_mapped += PAGE_SIZE;
+        mapped_pages++;
     }
+
+    heap_break += pages * PAGE_SIZE;
+    total_mapped += pages * PAGE_SIZE;
 
     HeapBlockHeader *new_block = (HeapBlockHeader *)region_start;
     new_block->magic = HEAP_MAGIC;
@@ -52,6 +79,7 @@ static bool heap_expand(size_t min_bytes)
     new_block->is_free = true;
     new_block->prev = NULL;
     new_block->next = NULL;
+    new_block->reserved = 0;
 
     if (heap_head == NULL) {
         heap_head = new_block;
@@ -71,6 +99,16 @@ static bool heap_expand(size_t min_bytes)
     }
 
     return true;
+
+rollback:
+    for (size_t i = 0; i < mapped_pages; ++i) {
+        uintptr_t va = region_start + (i * PAGE_SIZE);
+        uintptr_t phys = vmm_unmap_page(pml4, va);
+        if (phys != 0) {
+            pmm_free_frame(phys);
+        }
+    }
+    return false;
 }
 
 bool heap_init(size_t initial_pages)
@@ -79,36 +117,48 @@ bool heap_init(size_t initial_pages)
         initial_pages = 4;
     }
 
+    uint64_t flags = heap_irq_save();
     heap_head = NULL;
     heap_break = KERNEL_HEAP_START;
     total_mapped = 0;
-
-    return heap_expand((initial_pages * PAGE_SIZE) - sizeof(HeapBlockHeader));
+    bool ok = heap_expand_locked((initial_pages * PAGE_SIZE) - sizeof(HeapBlockHeader));
+    heap_irq_restore(flags);
+    return ok;
 }
 
 void *kmalloc(size_t size)
 {
-    if (size == 0 || heap_head == NULL) {
+    if (size == 0 ||
+        size > ((size_t)-1) - sizeof(HeapBlockHeader) - PAGE_SIZE - HEAP_ALIGN) {
         return NULL;
     }
 
     size_t aligned_size = align_up_size(size, HEAP_ALIGN);
+    uint64_t flags = heap_irq_save();
+
+    if (heap_head == NULL) {
+        heap_irq_restore(flags);
+        return NULL;
+    }
 
     for (int attempt = 0; attempt < 2; ++attempt) {
         HeapBlockHeader *curr = heap_head;
         while (curr != NULL) {
             if (curr->magic != HEAP_MAGIC) {
+                heap_irq_restore(flags);
                 return NULL;
             }
             if (curr->is_free && curr->size >= aligned_size) {
                 size_t remaining = curr->size - aligned_size;
                 if (remaining >= sizeof(HeapBlockHeader) + HEAP_ALIGN) {
-                    HeapBlockHeader *split = (HeapBlockHeader *)((uintptr_t)(curr + 1) + aligned_size);
+                    HeapBlockHeader *split =
+                        (HeapBlockHeader *)((uintptr_t)(curr + 1) + aligned_size);
                     split->magic = HEAP_MAGIC;
                     split->size = remaining - sizeof(HeapBlockHeader);
                     split->is_free = true;
                     split->prev = curr;
                     split->next = curr->next;
+                    split->reserved = 0;
 
                     if (curr->next != NULL) {
                         curr->next->prev = split;
@@ -118,16 +168,20 @@ void *kmalloc(size_t size)
                 }
 
                 curr->is_free = false;
-                return (void *)(curr + 1);
+                void *result = (void *)(curr + 1);
+                heap_irq_restore(flags);
+                return result;
             }
             curr = curr->next;
         }
 
-        if (!heap_expand(aligned_size)) {
+        if (!heap_expand_locked(aligned_size)) {
+            heap_irq_restore(flags);
             return NULL;
         }
     }
 
+    heap_irq_restore(flags);
     return NULL;
 }
 
@@ -149,8 +203,11 @@ void kfree(void *ptr)
         return;
     }
 
+    uint64_t flags = heap_irq_save();
+
     HeapBlockHeader *block = ((HeapBlockHeader *)ptr) - 1;
     if (block->magic != HEAP_MAGIC || block->is_free) {
+        heap_irq_restore(flags);
         return;
     }
 
@@ -177,15 +234,21 @@ void kfree(void *ptr)
         }
         block->magic = 0;
     }
+
+    heap_irq_restore(flags);
 }
 
 size_t heap_mapped_bytes(void)
 {
-    return total_mapped;
+    uint64_t flags = heap_irq_save();
+    size_t mapped = total_mapped;
+    heap_irq_restore(flags);
+    return mapped;
 }
 
 size_t heap_free_bytes(void)
 {
+    uint64_t flags = heap_irq_save();
     size_t free_total = 0;
     HeapBlockHeader *curr = heap_head;
     while (curr != NULL && curr->magic == HEAP_MAGIC) {
@@ -194,5 +257,6 @@ size_t heap_free_bytes(void)
         }
         curr = curr->next;
     }
+    heap_irq_restore(flags);
     return free_total;
 }

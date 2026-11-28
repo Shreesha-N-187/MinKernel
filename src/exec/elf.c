@@ -83,7 +83,10 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
         ehdr->e_ident[4] != ELFCLASS64 ||
         ehdr->e_ident[5] != ELFDATA2LSB ||
         ehdr->e_type != ET_EXEC ||
-        ehdr->e_machine != EM_X86_64) {
+        ehdr->e_machine != EM_X86_64 ||
+        ehdr->e_version != 1 ||
+        ehdr->e_ehsize != sizeof(elf64_ehdr_t) ||
+        ehdr->e_phnum == 0) {
         return false;
     }
 
@@ -113,6 +116,8 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
 
     mapped_user_page_t mapped[MAX_MAPPED_USER_PAGES];
     size_t mapped_count = 0;
+    bool has_load = false;
+    bool entry_valid = false;
 
     const elf64_phdr_t *phdrs = (const elf64_phdr_t *)(image + ehdr->e_phoff);
 
@@ -158,7 +163,8 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
                 }
             }
             if (already_mapped) {
-                continue;
+                cleanup_user_space(user_pml4, mapped, mapped_count);
+                return false;
             }
             if (mapped_count >= MAX_MAPPED_USER_PAGES) {
                 cleanup_user_space(user_pml4, mapped, mapped_count);
@@ -211,6 +217,19 @@ bool elf64_exec_buffer(const uint8_t *image, size_t image_size, uint64_t *exit_c
                 }
             }
         }
+
+        has_load = true;
+        if ((ph->p_flags & PF_X) != 0 &&
+            (ph->p_flags & PF_W) == 0 &&
+            ehdr->e_entry >= ph->p_vaddr &&
+            ehdr->e_entry < seg_end_raw) {
+            entry_valid = true;
+        }
+    }
+
+    if (!has_load || !entry_valid) {
+        cleanup_user_space(user_pml4, mapped, mapped_count);
+        return false;
     }
 
     /* Install unmapped stack guard page + demand-paged lower stack + eager top page */

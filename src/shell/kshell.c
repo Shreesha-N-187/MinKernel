@@ -77,6 +77,7 @@ static void cmd_help(void)
         "  halt                 Disable interrupts and halt CPU\n"
         "  fdtest               Verify per-process FD table and file syscalls (M1)\n"
         "  pgtest               Verify demand paging and stack guard page (M4)\n"
+        "  m8test               Run full M0-M8 hardening and stress suite (M8)\n"
     );
 }
 
@@ -429,14 +430,14 @@ static bool test_malformed_elf_cases(void)
     img.p_filesz = 0;
     img.p_memsz = 0x20ULL;
 
-    if (elf64_exec_buffer(raw, sizeof(raw), &code)) {
+    if (elf64_exec_buffer(raw, sizeof(img), &code)) {
         return false;
     }
 
     img.p_vaddr = 0x0000000000400000ULL;
     img.p_memsz = 0x1000ULL;
     img.e_entry = 0x0000800000000000ULL;
-    if (elf64_exec_buffer(raw, sizeof(raw), &code)) {
+    if (elf64_exec_buffer(raw, sizeof(img), &code)) {
         return false;
     }
 
@@ -984,6 +985,882 @@ static void cmd_pgtest(void)
     serial_puts("[pgtest] PASS: demand zero-fill, demand stack growth (2 faults), and stack guard page (#PF=142) verified (0 leaked frames).\n");
 }
 
+
+extern const uint8_t m8_stub_de_start[];
+extern const uint8_t m8_stub_de_end[];
+extern const uint8_t m8_stub_ud_start[];
+extern const uint8_t m8_stub_ud_end[];
+extern const uint8_t m8_stub_gp_start[];
+extern const uint8_t m8_stub_gp_end[];
+extern const uint8_t m8_stub_pf_start[];
+extern const uint8_t m8_stub_pf_end[];
+extern const uint8_t m8_stub_m1_start[];
+extern const uint8_t m8_stub_m1_end[];
+extern const uint8_t m8_stub_m4_sys_start[];
+extern const uint8_t m8_stub_m4_sys_end[];
+extern const uint8_t m8_stub_m4_grd_start[];
+extern const uint8_t m8_stub_m4_grd_end[];
+extern const uint8_t m8_stub_m6_abi_start[];
+extern const uint8_t m8_stub_m6_abi_end[];
+
+__asm__(
+    ".section .rodata\n"
+
+    "m8_stub_de_start:\n"
+    "  xor %rax, %rax\n"
+    "  xor %rdx, %rdx\n"
+    "  xor %rcx, %rcx\n"
+    "  div %rcx\n"
+    "m8_stub_de_end:\n"
+
+    "m8_stub_ud_start:\n"
+    "  ud2\n"
+    "m8_stub_ud_end:\n"
+
+    "m8_stub_gp_start:\n"
+    "  cli\n"
+    "m8_stub_gp_end:\n"
+
+    "m8_stub_pf_start:\n"
+    "  xor %rax, %rax\n"
+    "  mov (%rax), %rax\n"
+    "m8_stub_pf_end:\n"
+
+    "m8_stub_m1_start:\n"
+    /* Reject opening directory /bin */
+    "  mov $6, %rax\n"
+    "  mov $0x600020, %rdi\n"
+    "  xor %rsi, %rsi\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm1_fail\n"
+    /* Exhaust all 13 dynamic FD slots (3..15) */
+    "  mov $0x600100, %r15\n"
+    "  xor %r12, %r12\n"
+    ".Lm1_open_loop:\n"
+    "  mov $6, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  mov $1, %rsi\n"
+    "  syscall\n"
+    "  cmp $3, %rax\n"
+    "  jl .Lm1_fail\n"
+    "  cmp $15, %rax\n"
+    "  jg .Lm1_fail\n"
+    "  mov %rax, (%r15,%r12,8)\n"
+    "  inc %r12\n"
+    "  cmp $13, %r12\n"
+    "  jl .Lm1_open_loop\n"
+    /* 14th open must fail with -1 */
+    "  mov $6, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  mov $1, %rsi\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm1_fail\n"
+    /* Close slot 2 and verify exact FD slot reuse */
+    "  mov 16(%r15), %r13\n"
+    "  mov $8, %rax\n"
+    "  mov %r13, %rdi\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $6, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  xor %rsi, %rsi\n"
+    "  syscall\n"
+    "  cmp %r13, %rax\n"
+    "  jne .Lm1_fail\n"
+    /* Close all 13 FDs */
+    "  xor %r12, %r12\n"
+    ".Lm1_close_loop:\n"
+    "  mov $8, %rax\n"
+    "  mov (%r15,%r12,8), %rdi\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  inc %r12\n"
+    "  cmp $13, %r12\n"
+    "  jl .Lm1_close_loop\n"
+    /* Test 0-len write, 8-byte write, EOF read, seek(3), partial read, 0-len read */
+    "  mov $6, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  xor %rsi, %rsi\n"
+    "  syscall\n"
+    "  cmp $3, %rax\n"
+    "  jl .Lm1_fail\n"
+    "  mov %rax, %rbx\n"
+    "  mov $1, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x600040, %rsi\n"
+    "  xor %rdx, %rdx\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $1, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x600040, %rsi\n"
+    "  mov $8, %rdx\n"
+    "  syscall\n"
+    "  cmp $8, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $7, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x600080, %rsi\n"
+    "  mov $8, %rdx\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $9, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $3, %rsi\n"
+    "  syscall\n"
+    "  cmp $3, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $7, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x6000a0, %rsi\n"
+    "  mov $32, %rdx\n"
+    "  syscall\n"
+    "  cmp $5, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $7, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x600080, %rsi\n"
+    "  xor %rdx, %rdx\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $8, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    /* 20x repeated open/read/close stress */
+    "  xor %r12, %r12\n"
+    ".Lm1_stress:\n"
+    "  mov $6, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  xor %rsi, %rsi\n"
+    "  syscall\n"
+    "  cmp $3, %rax\n"
+    "  jl .Lm1_fail\n"
+    "  mov %rax, %rbx\n"
+    "  mov $7, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  mov $0x600080, %rsi\n"
+    "  mov $8, %rdx\n"
+    "  syscall\n"
+    "  cmp $8, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  mov $8, %rax\n"
+    "  mov %rbx, %rdi\n"
+    "  syscall\n"
+    "  cmp $0, %rax\n"
+    "  jne .Lm1_fail\n"
+    "  inc %r12\n"
+    "  cmp $20, %r12\n"
+    "  jl .Lm1_stress\n"
+    "  mov $4, %rax\n"
+    "  mov $85, %rdi\n"
+    "  syscall\n"
+    ".Lm1_fail:\n"
+    "  mov $4, %rax\n"
+    "  mov $1, %rdi\n"
+    "  syscall\n"
+    "m8_stub_m1_end:\n"
+
+    "m8_stub_m4_sys_start:\n"
+    /* SYS_SYSINFO into untouched demand page 0x600000 -> must fault in and succeed */
+    "  mov $5, %rax\n"
+    "  mov $0x600000, %rdi\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  je .Lm4_fail\n"
+    /* SYS_SYSINFO into guard page 0x601000 -> must return -1 safely */
+    "  mov $5, %rax\n"
+    "  mov $0x601000, %rdi\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm4_fail\n"
+    /* SYS_WRITE reading from guard page 0x601000 -> must return -1 safely */
+    "  mov $1, %rax\n"
+    "  mov $1, %rdi\n"
+    "  mov $0x601000, %rsi\n"
+    "  mov $8, %rdx\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm4_fail\n"
+    /* 2-page demand stack growth (touches 0x7FD000 and 0x7FE000) */
+    "  sub $0x2000, %rsp\n"
+    "  movq $0x1234, (%rsp)\n"
+    "  movq $0x5678, 0x1000(%rsp)\n"
+    "  mov (%rsp), %rax\n"
+    "  add 0x1000(%rsp), %rax\n"
+    "  add $0x2000, %rsp\n"
+    "  cmp $0x68AC, %rax\n"
+    "  jne .Lm4_fail\n"
+    "  mov $4, %rax\n"
+    "  mov $88, %rdi\n"
+    "  syscall\n"
+    ".Lm4_fail:\n"
+    "  mov $4, %rax\n"
+    "  mov $1, %rdi\n"
+    "  syscall\n"
+    "m8_stub_m4_sys_end:\n"
+
+    "m8_stub_m4_grd_start:\n"
+    "  mov $0x601000, %rbx\n"
+    "  mov (%rbx), %rax\n"
+    "  mov $4, %rax\n"
+    "  xor %rdi, %rdi\n"
+    "  syscall\n"
+    "m8_stub_m4_grd_end:\n"
+
+    "m8_stub_m6_abi_start:\n"
+    "  movabs $0x1111222233334444, %rbx\n"
+    "  movabs $0x2222333344445555, %rbp\n"
+    "  movabs $0x3333444455556666, %r12\n"
+    "  movabs $0x4444555566667777, %r13\n"
+    "  movabs $0x5555666677778888, %r14\n"
+    "  movabs $0x6666777788889999, %r15\n"
+    /* Valid syscalls: GETTID, YIELD */
+    "  mov $2, %rax\n"
+    "  syscall\n"
+    "  mov $3, %rax\n"
+    "  syscall\n"
+    /* Invalid syscalls: 0, 999, -1 */
+    "  xor %rax, %rax\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm6_fail\n"
+    "  mov $999, %rax\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm6_fail\n"
+    "  mov $-1, %rax\n"
+    "  syscall\n"
+    "  cmp $-1, %rax\n"
+    "  jne .Lm6_fail\n"
+    /* Verify callee-saved registers survived every syscall */
+    "  movabs $0x1111222233334444, %rdi\n"
+    "  cmp %rdi, %rbx\n"
+    "  jne .Lm6_fail\n"
+    "  movabs $0x2222333344445555, %rdi\n"
+    "  cmp %rdi, %rbp\n"
+    "  jne .Lm6_fail\n"
+    "  movabs $0x3333444455556666, %rdi\n"
+    "  cmp %rdi, %r12\n"
+    "  jne .Lm6_fail\n"
+    "  movabs $0x4444555566667777, %rdi\n"
+    "  cmp %rdi, %r13\n"
+    "  jne .Lm6_fail\n"
+    "  movabs $0x5555666677778888, %rdi\n"
+    "  cmp %rdi, %r14\n"
+    "  jne .Lm6_fail\n"
+    "  movabs $0x6666777788889999, %rdi\n"
+    "  cmp %rdi, %r15\n"
+    "  jne .Lm6_fail\n"
+    "  mov $4, %rax\n"
+    "  mov $66, %rdi\n"
+    "  syscall\n"
+    ".Lm6_fail:\n"
+    "  mov $4, %rax\n"
+    "  mov $1, %rdi\n"
+    "  syscall\n"
+    "m8_stub_m6_abi_end:\n"
+
+    ".previous\n"
+);
+
+static bool m8_run_ring3_code(const uint8_t *code, size_t code_len, uint64_t *exit_out)
+{
+    const uint64_t code_va = 0x0000000000400000ULL;
+    const uint64_t stk_va  = 0x00000000007FF000ULL;
+
+    size_t free_before = pmm_free_frame_count();
+    uintptr_t pml4 = vmm_create_user_pml4();
+    uintptr_t code_f = pmm_alloc_frame();
+    uintptr_t stk_f = pmm_alloc_frame();
+    if (pml4 == 0 || code_f == 0 || stk_f == 0) {
+        if (code_f) pmm_free_frame(code_f);
+        if (stk_f)  pmm_free_frame(stk_f);
+        if (pml4)   vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, stk_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    vmm_switch_pml4(pml4);
+    uint8_t *dst = (uint8_t *)(uintptr_t)code_va;
+    for (size_t i = 0; i < 4096; ++i) dst[i] = 0x90;
+    for (size_t i = 0; i < code_len && i < 4096; ++i) dst[i] = code[i];
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    uint64_t code_exit = 0;
+    vmm_switch_pml4(pml4);
+    bool ok = usermode_exec_entry(code_va, stk_va + 4096ULL - 16ULL, &code_exit);
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, stk_va);
+    pmm_free_frame(code_f);
+    pmm_free_frame(stk_f);
+    vmm_destroy_user_pml4(pml4);
+
+    if (exit_out != NULL) {
+        *exit_out = code_exit;
+    }
+    return ok && (pmm_free_frame_count() == free_before);
+}
+
+static bool m8_test_m0_heap(void)
+{
+    if (kmalloc(0) != NULL || kmalloc((size_t)-16) != NULL) {
+        return false;
+    }
+    void *warm = kmalloc(1024);
+    if (warm == NULL) {
+        return false;
+    }
+    kfree(warm);
+
+    size_t free_bytes_before = heap_free_bytes();
+    size_t frames_before = pmm_free_frame_count();
+
+    void *p1 = kmalloc(1);
+    void *p2 = kmalloc(17);
+    void *p3 = kmalloc(255);
+    bool aligned = (p1 != NULL && p2 != NULL && p3 != NULL &&
+                    (((uintptr_t)p1 & 0xFULL) == 0) &&
+                    (((uintptr_t)p2 & 0xFULL) == 0) &&
+                    (((uintptr_t)p3 & 0xFULL) == 0));
+    kfree(p2);
+    kfree(p1);
+    kfree(p3);
+
+    return aligned &&
+           (heap_free_bytes() == free_bytes_before) &&
+           (pmm_free_frame_count() == frames_before);
+}
+
+static bool m8_test_m1_fd_stress(void)
+{
+    const char *path = "/m8_fd_file";
+    const char *dir  = "/bin";
+    const char *data = "HELLO_M8";
+
+    vfs_remove(path);
+    vfs_node_t *warm = vfs_create(path);
+    if (warm != NULL) {
+        (void)vfs_write(warm, 0, data, 8);
+        vfs_remove(path);
+    }
+
+    size_t frames_before = pmm_free_frame_count();
+    const uint64_t code_va = 0x0000000000400000ULL;
+    const uint64_t data_va = 0x0000000000600000ULL;
+    const uint64_t stk_va  = 0x00000000007FF000ULL;
+
+    uintptr_t pml4 = vmm_create_user_pml4();
+    uintptr_t code_f = pmm_alloc_frame();
+    uintptr_t data_f = pmm_alloc_frame();
+    uintptr_t stk_f  = pmm_alloc_frame();
+    if (pml4 == 0 || code_f == 0 || data_f == 0 || stk_f == 0) {
+        if (code_f) pmm_free_frame(code_f);
+        if (data_f) pmm_free_frame(data_f);
+        if (stk_f)  pmm_free_frame(stk_f);
+        if (pml4)   vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, data_va, data_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_map_page(pml4, stk_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, data_va);
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(data_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    size_t stub_len = (size_t)(m8_stub_m1_end - m8_stub_m1_start);
+    vmm_switch_pml4(pml4);
+    uint8_t *ucode = (uint8_t *)(uintptr_t)code_va;
+    char *udata = (char *)(uintptr_t)data_va;
+    for (size_t i = 0; i < 4096; ++i) {
+        ucode[i] = 0x90;
+        udata[i] = 0;
+    }
+    for (size_t i = 0; i < stub_len; ++i) ucode[i] = m8_stub_m1_start[i];
+    for (size_t i = 0; path[i] != '\0'; ++i) udata[i] = path[i];
+    for (size_t i = 0; dir[i] != '\0'; ++i)  udata[0x20 + i] = dir[i];
+    for (size_t i = 0; data[i] != '\0'; ++i) udata[0x40 + i] = data[i];
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4, data_va);
+        vmm_unmap_page(pml4, stk_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(data_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    uint64_t exit_code = 0;
+    char partial[8];
+    for (size_t i = 0; i < sizeof(partial); ++i) partial[i] = '\0';
+
+    vmm_switch_pml4(pml4);
+    bool ok = usermode_exec_entry(code_va, stk_va + 4096ULL - 16ULL, &exit_code);
+    const char *upart = (const char *)(uintptr_t)(data_va + 0xA0ULL);
+    for (size_t i = 0; i < 5; ++i) partial[i] = upart[i];
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, data_va);
+    vmm_unmap_page(pml4, stk_va);
+    pmm_free_frame(code_f);
+    pmm_free_frame(data_f);
+    pmm_free_frame(stk_f);
+    vmm_destroy_user_pml4(pml4);
+    vfs_remove(path);
+
+    return ok && (exit_code == 85ULL) && s_eq(partial, "LO_M8") &&
+           (pmm_free_frame_count() == frames_before);
+}
+
+static bool m8_test_m2_exceptions(void)
+{
+    uint64_t ec = 0;
+    if (!m8_run_ring3_code(m8_stub_de_start, (size_t)(m8_stub_de_end - m8_stub_de_start), &ec) ||
+        ec != 128ULL) {
+        return false;
+    }
+    if (!m8_run_ring3_code(m8_stub_ud_start, (size_t)(m8_stub_ud_end - m8_stub_ud_start), &ec) ||
+        ec != 134ULL) {
+        return false;
+    }
+    if (!m8_run_ring3_code(m8_stub_gp_start, (size_t)(m8_stub_gp_end - m8_stub_gp_start), &ec) ||
+        ec != 141ULL) {
+        return false;
+    }
+    if (!m8_run_ring3_code(m8_stub_pf_start, (size_t)(m8_stub_pf_end - m8_stub_pf_start), &ec) ||
+        ec != 142ULL) {
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    mutex_t *lock;
+    semaphore_t *done_sem;
+    volatile uint64_t *counter;
+    uint64_t iters;
+} m8_worker_arg_t;
+
+static void m8_worker_fn(void *arg)
+{
+    m8_worker_arg_t *w = (m8_worker_arg_t *)arg;
+    for (uint64_t i = 0; i < w->iters; ++i) {
+        mutex_lock(w->lock);
+        (*w->counter)++;
+        mutex_unlock(w->lock);
+        if ((i & 31ULL) == 0) {
+            sched_yield();
+        }
+    }
+    if (w->done_sem != NULL) {
+        sem_post(w->done_sem);
+    }
+}
+
+static bool m8_test_m3_threads(void)
+{
+    kthread_join(NULL);
+
+    mutex_t lock;
+    semaphore_t done_sem;
+    mutex_init(&lock);
+    sem_init(&done_sem, 0);
+    volatile uint64_t counter = 0;
+
+    size_t heap_free_base = 0;
+    size_t frames_base = 0;
+
+    for (int round = 0; round < 2; ++round) {
+        if (round == 1) {
+            heap_free_base = heap_free_bytes();
+            frames_base = pmm_free_frame_count();
+        }
+
+        m8_worker_arg_t jarg = { &lock, NULL, &counter, 50 };
+        kthread_t *joined[4];
+        for (int t = 0; t < 4; ++t) {
+            joined[t] = kthread_create(m8_worker_fn, &jarg);
+            if (joined[t] == NULL) {
+                for (int k = 0; k < t; ++k) kthread_join(joined[k]);
+                return false;
+            }
+        }
+        for (int t = 0; t < 4; ++t) {
+            kthread_join(joined[t]);
+        }
+
+        m8_worker_arg_t darg = { &lock, &done_sem, &counter, 5 };
+        for (int t = 0; t < 2; ++t) {
+            if (kthread_create(m8_worker_fn, &darg) == NULL) {
+                return false;
+            }
+        }
+        for (int t = 0; t < 2; ++t) {
+            sem_wait(&done_sem);
+        }
+        for (int s = 0; s < 32; ++s) {
+            sched_yield();
+            (void)sched_reap();
+        }
+    }
+
+    return (counter == 2ULL * (4ULL * 50ULL + 2ULL * 5ULL)) &&
+           (heap_free_bytes() == heap_free_base) &&
+           (pmm_free_frame_count() == frames_base);
+}
+
+static bool m8_test_m4_paging_stress(void)
+{
+    const uint64_t code_va       = 0x0000000000400000ULL;
+    const uint64_t demand_va     = 0x0000000000600000ULL;
+    const uint64_t guard_data_va = 0x0000000000601000ULL;
+    const uint64_t stk_guard_va  = 0x00000000007FC000ULL;
+    const uint64_t stk_dem1_va   = 0x00000000007FD000ULL;
+    const uint64_t stk_dem2_va   = 0x00000000007FE000ULL;
+    const uint64_t stk_top_va    = 0x00000000007FF000ULL;
+
+    /* 5 stress iterations of syscall-into-demand + guard-reject + 2-page stack growth */
+    for (int iter = 0; iter < 5; ++iter) {
+        size_t frames_before = pmm_free_frame_count();
+        uint64_t faults_before = vmm_demand_fault_count();
+
+        uintptr_t pml4 = vmm_create_user_pml4();
+        uintptr_t code_f = pmm_alloc_frame();
+        uintptr_t stk_f = pmm_alloc_frame();
+        if (pml4 == 0 || code_f == 0 || stk_f == 0) {
+            if (code_f) pmm_free_frame(code_f);
+            if (stk_f)  pmm_free_frame(stk_f);
+            if (pml4)   vmm_destroy_user_pml4(pml4);
+            return false;
+        }
+
+        if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+            !vmm_map_page(pml4, stk_top_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+            !vmm_mark_demand_page(pml4, demand_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+            !vmm_mark_guard_page(pml4, guard_data_va) ||
+            !vmm_mark_guard_page(pml4, stk_guard_va) ||
+            !vmm_mark_demand_page(pml4, stk_dem1_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+            !vmm_mark_demand_page(pml4, stk_dem2_va, VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE)) {
+            vmm_unmap_page(pml4, code_va);
+            vmm_unmap_page(pml4, stk_top_va);
+            pmm_free_frame(code_f);
+            pmm_free_frame(stk_f);
+            vmm_destroy_user_pml4(pml4);
+            return false;
+        }
+
+        size_t slen = (size_t)(m8_stub_m4_sys_end - m8_stub_m4_sys_start);
+        vmm_switch_pml4(pml4);
+        uint8_t *ucode = (uint8_t *)(uintptr_t)code_va;
+        for (size_t i = 0; i < 4096; ++i) ucode[i] = 0x90;
+        for (size_t i = 0; i < slen; ++i) ucode[i] = m8_stub_m4_sys_start[i];
+        vmm_switch_pml4(vmm_kernel_pml4());
+
+        vmm_unmap_page(pml4, code_va);
+        if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER)) {
+            vmm_unmap_page(pml4, stk_top_va);
+            pmm_free_frame(code_f);
+            pmm_free_frame(stk_f);
+            vmm_destroy_user_pml4(pml4);
+            return false;
+        }
+
+        uint64_t exit_code = 0;
+        vmm_switch_pml4(pml4);
+        bool ok = usermode_exec_entry(code_va, stk_top_va + 4096ULL - 16ULL, &exit_code);
+        vmm_switch_pml4(vmm_kernel_pml4());
+
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, stk_top_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+
+        if (!ok || exit_code != 88ULL ||
+            (vmm_demand_fault_count() - faults_before) != 3ULL ||
+            pmm_free_frame_count() != frames_before) {
+            return false;
+        }
+    }
+
+    /* Guard-page READ fault must terminate with #PF (142) and 0 demand faults */
+    size_t frames_before = pmm_free_frame_count();
+    uint64_t faults_before = vmm_demand_fault_count();
+    uintptr_t pml4 = vmm_create_user_pml4();
+    uintptr_t code_f = pmm_alloc_frame();
+    uintptr_t stk_f = pmm_alloc_frame();
+    if (pml4 == 0 || code_f == 0 || stk_f == 0) {
+        if (code_f) pmm_free_frame(code_f);
+        if (stk_f)  pmm_free_frame(stk_f);
+        if (pml4)   vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER) ||
+        !vmm_map_page(pml4, stk_top_va, stk_f, VMM_PRESENT | VMM_WRITABLE | VMM_USER | VMM_NO_EXECUTE) ||
+        !vmm_mark_guard_page(pml4, guard_data_va)) {
+        vmm_unmap_page(pml4, code_va);
+        vmm_unmap_page(pml4, stk_top_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    size_t glen = (size_t)(m8_stub_m4_grd_end - m8_stub_m4_grd_start);
+    vmm_switch_pml4(pml4);
+    uint8_t *ucode = (uint8_t *)(uintptr_t)code_va;
+    for (size_t i = 0; i < 4096; ++i) ucode[i] = 0x90;
+    for (size_t i = 0; i < glen; ++i) ucode[i] = m8_stub_m4_grd_start[i];
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    if (!vmm_map_page(pml4, code_va, code_f, VMM_PRESENT | VMM_USER)) {
+        vmm_unmap_page(pml4, stk_top_va);
+        pmm_free_frame(code_f);
+        pmm_free_frame(stk_f);
+        vmm_destroy_user_pml4(pml4);
+        return false;
+    }
+
+    uint64_t exit_code = 0;
+    vmm_switch_pml4(pml4);
+    bool ok = usermode_exec_entry(code_va, stk_top_va + 4096ULL - 16ULL, &exit_code);
+    vmm_switch_pml4(vmm_kernel_pml4());
+
+    vmm_unmap_page(pml4, code_va);
+    vmm_unmap_page(pml4, stk_top_va);
+    pmm_free_frame(code_f);
+    pmm_free_frame(stk_f);
+    vmm_destroy_user_pml4(pml4);
+
+    return ok && (exit_code == 142ULL) &&
+           (vmm_demand_fault_count() == faults_before) &&
+           (pmm_free_frame_count() == frames_before);
+}
+
+static bool m8_test_m5_vfs_stress(void)
+{
+    if (vfs_remove("/")) {
+        return false;
+    }
+    vfs_remove("/m8_vfs/tmp");
+    vfs_remove("/m8_vfs");
+
+    /* Warm up heap once */
+    vfs_node_t *wd = vfs_mkdir("/m8_vfs");
+    vfs_node_t *wf = vfs_create("/m8_vfs/tmp");
+    if (wd == NULL || wf == NULL) {
+        return false;
+    }
+    if (vfs_mkdir("/m8_vfs") != NULL || vfs_create("/m8_vfs/tmp") != NULL) {
+        vfs_remove("/m8_vfs/tmp");
+        vfs_remove("/m8_vfs");
+        return false;
+    }
+    (void)vfs_write(wf, 0, "0123456789ABCDEF", 16);
+    vfs_remove("/m8_vfs/tmp");
+    vfs_remove("/m8_vfs");
+
+    size_t heap_before = heap_free_bytes();
+    size_t frames_before = pmm_free_frame_count();
+
+    for (int i = 0; i < 20; ++i) {
+        if (vfs_mkdir("/m8_vfs") == NULL) {
+            return false;
+        }
+        vfs_node_t *f = vfs_create("/m8_vfs/tmp");
+        if (f == NULL) {
+            vfs_remove("/m8_vfs");
+            return false;
+        }
+        const char *msg = "VFS_STRESS_OK";
+        char buf[16];
+        for (size_t b = 0; b < sizeof(buf); ++b) buf[b] = '\0';
+        if (vfs_write(f, 0, msg, 13) != 13 ||
+            vfs_read(f, 0, buf, 13) != 13 ||
+            !s_eq(buf, msg) ||
+            !vfs_remove("/m8_vfs/tmp") ||
+            !vfs_remove("/m8_vfs")) {
+            return false;
+        }
+    }
+
+    return (heap_free_bytes() == heap_before) &&
+           (pmm_free_frame_count() == frames_before);
+}
+
+static bool m8_test_m6_syscall_abi(void)
+{
+    uint64_t ec = 0;
+    return m8_run_ring3_code(m8_stub_m6_abi_start,
+                             (size_t)(m8_stub_m6_abi_end - m8_stub_m6_abi_start),
+                             &ec) && (ec == 66ULL);
+}
+
+static bool m8_test_m7_elf_hardening(void)
+{
+    struct __attribute__((packed)) {
+        uint8_t e_ident[16];
+        uint16_t e_type;
+        uint16_t e_machine;
+        uint32_t e_version;
+        uint64_t e_entry;
+        uint64_t e_phoff;
+        uint64_t e_shoff;
+        uint32_t e_flags;
+        uint16_t e_ehsize;
+        uint16_t e_phentsize;
+        uint16_t e_phnum;
+        uint16_t e_shentsize;
+        uint16_t e_shnum;
+        uint16_t e_shstrndx;
+        struct __attribute__((packed)) {
+            uint32_t p_type;
+            uint32_t p_flags;
+            uint64_t p_offset;
+            uint64_t p_vaddr;
+            uint64_t p_paddr;
+            uint64_t p_filesz;
+            uint64_t p_memsz;
+            uint64_t p_align;
+        } ph[2];
+    } img;
+
+    uint8_t *raw = (uint8_t *)&img;
+    uint64_t ec = 0;
+    size_t frames_before = pmm_free_frame_count();
+
+    for (size_t i = 0; i < sizeof(img); ++i) raw[i] = 0;
+    img.e_ident[0] = 0x7F; img.e_ident[1] = 'E'; img.e_ident[2] = 'L'; img.e_ident[3] = 'F';
+    img.e_ident[4] = 2; img.e_ident[5] = 1;
+    img.e_type = 2; img.e_machine = 62; img.e_version = 1;
+    img.e_entry = 0x0000000000400000ULL;
+    img.e_phoff = 64; img.e_ehsize = 64; img.e_phentsize = 56;
+
+    /* 1. Zero program headers must be rejected */
+    img.e_phnum = 0;
+    if (elf64_exec_buffer(raw, sizeof(img), &ec)) return false;
+
+    /* 2. Entry point inside non-executable RW segment must be rejected */
+    img.e_phnum = 1;
+    img.ph[0].p_type = 1; img.ph[0].p_flags = 6; /* PF_R | PF_W */
+    img.ph[0].p_vaddr = 0x0000000000400000ULL; img.ph[0].p_memsz = 0x1000ULL;
+    if (elf64_exec_buffer(raw, sizeof(img), &ec)) return false;
+
+    /* 3. Partial-load failure: valid 1st PT_LOAD + stack-guard colliding 2nd PT_LOAD */
+    img.e_phnum = 2;
+    img.ph[0].p_type = 1; img.ph[0].p_flags = 5; /* PF_R | PF_X */
+    img.ph[0].p_vaddr = 0x0000000000400000ULL; img.ph[0].p_memsz = 0x1000ULL;
+    img.ph[1].p_type = 1; img.ph[1].p_flags = 6; /* PF_R | PF_W */
+    img.ph[1].p_vaddr = 0x00000000007FB000ULL; img.ph[1].p_memsz = 0x1000ULL;
+    if (elf64_exec_buffer(raw, sizeof(img), &ec)) return false;
+
+    /* 4. Overlapping PT_LOAD page ranges must be rejected with 0 leaks */
+    img.ph[0].p_memsz = 0x2000ULL;
+    img.ph[1].p_vaddr = 0x0000000000401000ULL; img.ph[1].p_memsz = 0x1000ULL;
+    if (elf64_exec_buffer(raw, sizeof(img), &ec)) return false;
+
+    if (pmm_free_frame_count() != frames_before) {
+        return false;
+    }
+
+    /* 5. Repeated valid ELF runs after heap warmup: 0 frame & 0 heap leaks */
+    if (!elf64_exec_path("/bin/hello", &ec) || ec != 42ULL) return false;
+    if (!elf64_exec_path("/bin/sysinfo", &ec) || ec != 0ULL) return false;
+
+    size_t heap_after_warm = heap_free_bytes();
+    size_t frames_after_warm = pmm_free_frame_count();
+    for (int i = 0; i < 2; ++i) {
+        if (!elf64_exec_path("/bin/hello", &ec) || ec != 42ULL) return false;
+        if (!elf64_exec_path("/bin/sysinfo", &ec) || ec != 0ULL) return false;
+    }
+
+    return (heap_free_bytes() == heap_after_warm) &&
+           (pmm_free_frame_count() == frames_after_warm);
+}
+
+static void cmd_m8test(void)
+{
+    serial_puts("[m8test] Running M0-M8 hardening & stress verification...\n");
+    bool ok0 = m8_test_m0_heap();
+    serial_puts("  M0/Heap (align, overflow, coalesce): ");
+    serial_puts(ok0 ? "PASS\n" : "FAIL\n");
+
+    bool ok1 = m8_test_m1_fd_stress();
+    serial_puts("  M1/FD   (exhaust, reuse, dir, EOF, 20x): ");
+    serial_puts(ok1 ? "PASS\n" : "FAIL\n");
+
+    bool ok2 = m8_test_m2_exceptions();
+    serial_puts("  M2/IDT  (#DE, #UD, #GP, #PF Ring 3): ");
+    serial_puts(ok2 ? "PASS\n" : "FAIL\n");
+
+    bool ok3 = m8_test_m3_threads();
+    serial_puts("  M3/Sched(join, reap, invalid-join, 4x): ");
+    serial_puts(ok3 ? "PASS\n" : "FAIL\n");
+
+    bool ok4 = m8_test_m4_paging_stress();
+    serial_puts("  M4/VMM  (demand-sys, guard-rd, 5x): ");
+    serial_puts(ok4 ? "PASS\n" : "FAIL\n");
+
+    bool ok5 = m8_test_m5_vfs_stress();
+    serial_puts("  M5/VFS  (root, dup, 20x cycle, 0-leak): ");
+    serial_puts(ok5 ? "PASS\n" : "FAIL\n");
+
+    bool ok6 = m8_test_m6_syscall_abi();
+    serial_puts("  M6/ABI  (invalid syscalls + reg save): ");
+    serial_puts(ok6 ? "PASS\n" : "FAIL\n");
+
+    bool ok7 = m8_test_m7_elf_hardening();
+    serial_puts("  M7/ELF  (overlap, rollback, entry, 2x): ");
+    serial_puts(ok7 ? "PASS\n" : "FAIL\n");
+
+    if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
+        serial_puts("[m8test] PASS: All M0-M8 hardening & stress suites verified with 0 leaks.\n");
+    } else {
+        serial_puts("[m8test] FAIL: One or more M0-M8 suites failed.\n");
+    }
+}
+
 static void cmd_ps(void)
 {
     uint64_t tids[16];
@@ -1198,6 +2075,8 @@ static void execute_line(char *line)
     } else if (s_eq(line, "quit")) {
         serial_puts("[MinKernel] Exiting QEMU...\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
+    } else if (s_eq(line, "m8test")) {
+        cmd_m8test();
     } else if (s_eq(line, "pgtest")) {
         cmd_pgtest();
     } else if (s_eq(line, "fdtest")) {
