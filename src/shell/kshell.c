@@ -58,43 +58,36 @@ static void put_dec(uint64_t val)
 static void cmd_help(void)
 {
     serial_puts(
-        "\033[1;36m"
-        "  __  __ _       _  __                    _\n"
-        " |  \\/  (_)_ __ | |/ /___ _ __ _ __   ___| |  \033[1;37mx86_64 Freestanding Kernel\033[1;36m\n"
-        " | |\\/| | | '_ \\| ' // _ \\ '__| '_ \\ / _ \\ |  \033[0mRing 0/3 | VFS | ELF64 | IPC\033[1;36m\n"
-        " | |  | | | | | | . \\  __/ |  | | | |  __/ |  \033[1;33mMilestones M0 - M11 Verified\033[1;36m\n"
-        " |_|  |_|_|_| |_|_|\\_\\___|_|  |_| |_|\\___|_|  \033[0m\n\n"
-        "\033[1;36m [ CORE & TELEMETRY ]\033[0m\n"
-        "  \033[1;32mhelp\033[0m                  Display this interactive command reference\n"
-        "  \033[1;32muname\033[0m                 Show x86_64 architecture, LAPIC tick rate, and uptime\n"
-        "  \033[1;32mfetch\033[0m                 Display live neofetch-style kernel system card\n"
-        "  \033[1;32mmem\033[0m                   Inspect PMM frame usage and kernel heap statistics\n"
-        "  \033[1;32mps\033[0m                    List active kernel threads and context-switch counts\n"
-        "  \033[1;32mquit\033[0m                  Exit QEMU cleanly via isa-debug-exit port (0xF4)\n"
-        "  \033[1;32mhalt\033[0m                  Disable hardware interrupts and halt the CPU\n\n"
-        "\033[1;36m [ VIRTUAL FILE SYSTEM (VFS) ]\033[0m\n"
-        "  \033[1;32mls [path]\033[0m             List directory entries and file sizes (default: /)\n"
-        "  \033[1;32mtree [path]\033[0m           Display recursive VFS directory tree (default: /)\n"
-        "  \033[1;32mcat <path>\033[0m            Read and print the contents of a VFS file\n"
-        "  \033[1;32mmkdir <path>\033[0m          Create a new directory node in the VFS tree\n"
-        "  \033[1;32mtouch <path>\033[0m          Create an empty file node at the given path\n"
-        "  \033[1;32mwrite <path> <text>\033[0m   Write or overwrite text data into a VFS file\n"
-        "  \033[1;32mrm <path>\033[0m             Remove a file or an empty directory from VFS\n\n"
-        "\033[1;36m [ RING 3, ELF64 & FAULT ISOLATION ]\033[0m\n"
-        "  \033[1;32mring3\033[0m                 Enter CPL=3 user mode and invoke syscall/sysret\n"
-        "  \033[1;32mexec <path>\033[0m           Load and execute a compiled ELF64 binary from VFS\n"
-        "  \033[1;32mbaduser\033[0m               Prove Ring 3 #PF isolation without crashing kernel\n"
-        "  \033[1;32mfault\033[0m                 Trigger a controlled kernel #PF for CR2 diagnostics\n\n"
-        "\033[1;36m [ KERNEL VERIFICATION SUITES (M0 - M11) ]\033[0m\n"
-        "  \033[1;32mmmtest\033[0m        \033[1;33m[M0]\033[0m    PMM 4K alignment, VMM map/translate & heap coalescing\n"
-        "  \033[1;32mfdtest\033[0m        \033[1;33m[M1]\033[0m    Per-process FD table & POSIX-style file syscalls\n"
-        "  \033[1;32mschedtest\033[0m     \033[1;33m[M3]\033[0m    Multi-thread mutex, semaphore & preemption safety\n"
-        "  \033[1;32mpgtest\033[0m        \033[1;33m[M4]\033[0m    Demand zero-paging & stack guard-page protection\n"
-        "  \033[1;32mm8test\033[0m        \033[1;33m[M0-M8]\033[0m Full hardening, exception-isolation & 0-leak gauntlet\n"
-        "  \033[1;32mproctest\033[0m      \033[1;33m[M9]\033[0m    Process spawn, wait, address-space isolation & cleanup\n"
-        "  \033[1;32mpipetest\033[0m      \033[1;33m[M10]\033[0m   UNIX pipes, Ring 3 SYS_PIPE & blocking 4KB IPC\n"
-        "  \033[1;32mdeadlocktest\033[0m  \033[1;33m[M11]\033[0m   Banker's safe-sequence & circular-wait detection\n"
-        "  \033[1;32mverify\033[0m        \033[1;33m[ALL]\033[0m   Run full M0-M11 audit suite with summary scoreboard\n"
+        "\n"
+        "    \033[1;33m__|__|__|__\033[0m      \033[1;36m__  __ _       _  __                    _\033[0m\n"
+        "   \033[1;33m|\033[1;37m   x86_64  \033[1;33m|\033[0m    \033[1;36m|  \\/  (_)_ __ | |/ /___ _ __ _ __   ___| |\033[0m\n"
+        "  \033[1;33m=|\033[1;32m  MINKERN  \033[1;33m|=\033[0m   \033[1;36m| |\\/| | | '_ \\| ' // _ \\ '__| '_ \\ / _ \\ |\033[0m\n"
+        "   \033[1;33m|\033[1;35m  RING 0/3 \033[1;33m|\033[0m    \033[1;36m| |  | | | | | | . \\  __/ |  | | | |  __/ |\033[0m\n"
+        "    \033[1;33m\"\"|\"\"|\"\"|\"\"\033[0m     \033[1;36m|_|  |_|_|_| |_|_|\\_\\___|_|  |_| |_|\\___|_|\033[0m\n"
+        "                     \033[0;37m[ VMM | VFS | ELF64 | IPC | Deadlock | Simulators ]\033[0m\n\n"
+        "\033[1;36m+==================================================================+\033[0m\n"
+        "\033[1;36m|\033[0m                \033[1;37mMINKERNEL x86_64 :: COMMAND CENTER\033[0m                \033[1;36m|\033[0m\n"
+        "\033[1;36m+==================================================================+\033[0m\n\n"
+        "  \033[1;36m[ SYSTEM & FILESYSTEM ]\033[0m\n"
+        "   |-- \033[1;32mfetch\033[0m              Live kernel, CPU & memory info card\n"
+        "   |-- \033[1;32mmem\033[0m                Physical memory & heap usage bars\n"
+        "   |-- \033[1;32mps\033[0m                 Active processes & thread states\n"
+        "   |-- \033[1;32mtree / ls [path]\033[0m   Explore the in-memory filesystem\n"
+        "   |-- \033[1;32mcat / write / rm\033[0m   Read, write & manage VFS files (mkdir, touch)\n"
+        "   \\-- \033[1;32muname / quit\033[0m       Kernel uptime / clean zero-leak shutdown\n\n"
+        "  \033[1;35m[ EXECUTION & ISOLATION ]\033[0m\n"
+        "   |-- \033[1;32mexec <path>\033[0m        Run Ring 3 ELF64 binary (/bin/hello, /bin/sysinfo)\n"
+        "   |-- \033[1;32mring3\033[0m              Verify Ring 0 -> Ring 3 syscall transition\n"
+        "   \\-- \033[1;32mbaduser / fault\033[0m    Trigger Ring 3 #PF isolation / CR2 diagnostics\n\n"
+        "  \033[1;33m[ INTERACTIVE SIMULATORS ]\033[0m\n"
+        "   |-- \033[1;32mschedsim [q]\033[0m       CPU scheduling Gantt chart (FCFS/SJF/Prio/RR)\n"
+        "   \\-- \033[1;32mpagesim [n|belady]\033[0m Page replacement (FIFO/LRU/OPT & Belady's Anomaly)\n\n"
+        "  \033[1;32m[ KERNEL VERIFICATION ]\033[0m\n"
+        "   |-- \033[1;32mverify\033[0m             Run full subsystem audit + leak scoreboard\n"
+        "   |-- \033[1;32mdeadlocktest\033[0m       Banker's algorithm & circular-wait detection\n"
+        "   |-- \033[1;32mpipetest\033[0m           Blocking UNIX pipe & EPIPE IPC tests\n"
+        "   |-- \033[1;32mproctest\033[0m           Process spawn, wait & address-space cleanup\n"
+        "   \\-- \033[1;32mm8test\033[0m             Deep stress suite (mm, fd, sched, pg, vfs, elf)\n\n"
     );
 }
 
@@ -2338,10 +2331,375 @@ static void cmd_tree(const char *arg)
     tree_walk(root, 0, 0U);
 }
 
+
+/* ==================== M12: INTERACTIVE SIMULATORS ==================== */
+
+static int sim_parse_int(const char *s, int fallback, int min_v, int max_v)
+{
+    if (s == NULL || s[0] == '\0') return fallback;
+    int val = 0;
+    for (int i = 0; s[i] != '\0'; ++i) {
+        if (s[i] < '0' || s[i] > '9') return fallback;
+        val = val * 10 + (s[i] - '0');
+        if (val > max_v) return max_v;
+    }
+    if (val < min_v) return min_v;
+    return val;
+}
+
+static void sim_put_fixed2(uint64_t val_x100)
+{
+    uint64_t whole = val_x100 / 100ULL;
+    uint64_t frac  = val_x100 % 100ULL;
+    if (whole < 10ULL) serial_puts(" ");
+    put_dec(whole);
+    serial_puts(".");
+    if (frac < 10ULL) serial_puts("0");
+    put_dec(frac);
+}
+
+/* Returns: 0 = Auto-Play, 1 = Step-by-Step, 2 = Instant, -1 = Quit */
+static char sim_getc(void)
+{
+    char c = 0;
+    while (!serial_try_getc(&c)) {
+        __asm__ volatile("pause");
+    }
+    return c;
+}
+
+static int sim_prompt_mode(void)
+{
+    serial_puts("Mode: \033[1;32m[A]\033[0m Auto-Play  \033[1;33m[S]\033[0m Step-by-Step  \033[1;36m[I]\033[0m Instant  \033[1;31m[Q]\033[0m Quit > ");
+    for (;;) {
+        char c = sim_getc();
+        if (c == 'a' || c == 'A') { serial_puts("Auto\n\n"); return 0; }
+        if (c == 's' || c == 'S') { serial_puts("Step \033[0;37m(SPACE/ENTER: next | Q: quit)\033[0m\n\n"); return 1; }
+        if (c == 'i' || c == 'I' || c == '\r' || c == '\n') { serial_puts("Instant\n\n"); return 2; }
+        if (c == 'q' || c == 'Q') { serial_puts("Quit\n"); return -1; }
+    }
+}
+
+static bool sim_step_pause(int mode)
+{
+    if (mode == 2) return true;
+    if (mode == 0) {
+        uint64_t start = lapic_timer_ticks();
+        while ((lapic_timer_ticks() - start) < 22ULL) {
+            __asm__ volatile("pause");
+        }
+        return true;
+    }
+    for (;;) {
+        char c = sim_getc();
+        if (c == 'q' || c == 'Q') {
+            serial_puts("\n\033[1;33m[Simulation stopped]\033[0m\n");
+            return false;
+        }
+        if (c == ' ' || c == '\r' || c == '\n') {
+            return true;
+        }
+    }
+}
+
+static const char *sim_proc_color(int pid)
+{
+    switch (pid) {
+        case 1: return "\033[1;36m";
+        case 2: return "\033[1;32m";
+        case 3: return "\033[1;33m";
+        default: return "\033[1;35m";
+    }
+}
+
+static void sim_print_gantt_block(int pid, int dur)
+{
+    serial_puts(sim_proc_color(pid));
+    serial_puts(" P");
+    put_dec((uint64_t)pid);
+    serial_puts("(");
+    put_dec((uint64_t)dur);
+    serial_puts(") \033[0m|");
+}
+
+static void cmd_schedsim(const char *arg)
+{
+    int q = sim_parse_int(arg, 3, 1, 10);
+    const int n = 4;
+    const int pids[4]  = {1, 2, 3, 4};
+    const int burst[4] = {6, 3, 8, 4};
+    const int prio[4]  = {2, 1, 4, 3};
+
+    serial_puts("\033[1;36m[ CPU SCHEDULING SIMULATOR ]\033[0m\n");
+    serial_puts("Workload: ");
+    for (int i = 0; i < n; ++i) {
+        serial_puts(sim_proc_color(pids[i]));
+        serial_puts("P");
+        put_dec((uint64_t)pids[i]);
+        serial_puts("\033[0m(b=");
+        put_dec((uint64_t)burst[i]);
+        serial_puts(",p=");
+        put_dec((uint64_t)prio[i]);
+        serial_puts(") ");
+    }
+    serial_puts("| RR Quantum=");
+    put_dec((uint64_t)q);
+    serial_puts("\n");
+
+    int mode = sim_prompt_mode();
+    if (mode < 0) return;
+
+    uint64_t awt[4] = {0, 0, 0, 0};
+    uint64_t atat[4] = {0, 0, 0, 0};
+
+    /* 1. FCFS */
+    serial_puts("  \033[1;37mFCFS    :\033[0m |");
+    int t = 0, wsum = 0, tsum = 0;
+    for (int i = 0; i < n; ++i) {
+        sim_print_gantt_block(pids[i], burst[i]);
+        wsum += t;
+        t += burst[i];
+        tsum += t;
+        if (!sim_step_pause(mode)) return;
+    }
+    serial_puts("\n");
+    awt[0] = ((uint64_t)wsum * 100ULL) / (uint64_t)n;
+    atat[0] = ((uint64_t)tsum * 100ULL) / (uint64_t)n;
+
+    /* 2. SJF (order by shortest burst: P2, P4, P1, P3) */
+    const int sjf_ord[4] = {1, 3, 0, 2};
+    serial_puts("  \033[1;37mSJF     :\033[0m |");
+    t = 0; wsum = 0; tsum = 0;
+    for (int i = 0; i < n; ++i) {
+        int idx = sjf_ord[i];
+        sim_print_gantt_block(pids[idx], burst[idx]);
+        wsum += t;
+        t += burst[idx];
+        tsum += t;
+        if (!sim_step_pause(mode)) return;
+    }
+    serial_puts("\n");
+    awt[1] = ((uint64_t)wsum * 100ULL) / (uint64_t)n;
+    atat[1] = ((uint64_t)tsum * 100ULL) / (uint64_t)n;
+
+    /* 3. Priority (lower number = higher priority: P2, P1, P4, P3) */
+    const int prio_ord[4] = {1, 0, 3, 2};
+    serial_puts("  \033[1;37mPRIORITY:\033[0m |");
+    t = 0; wsum = 0; tsum = 0;
+    for (int i = 0; i < n; ++i) {
+        int idx = prio_ord[i];
+        sim_print_gantt_block(pids[idx], burst[idx]);
+        wsum += t;
+        t += burst[idx];
+        tsum += t;
+        if (!sim_step_pause(mode)) return;
+    }
+    serial_puts("\n");
+    awt[2] = ((uint64_t)wsum * 100ULL) / (uint64_t)n;
+    atat[2] = ((uint64_t)tsum * 100ULL) / (uint64_t)n;
+
+    /* 4. Round-Robin (quantum = q) */
+    int rem[4] = {6, 3, 8, 4};
+    int finish[4] = {0, 0, 0, 0};
+    int done = 0;
+    t = 0;
+    serial_puts("  \033[1;37mRR(q=");
+    put_dec((uint64_t)q);
+    serial_puts(") :\033[0m |");
+    while (done < n) {
+        for (int i = 0; i < n; ++i) {
+            if (rem[i] <= 0) continue;
+            int slice = (rem[i] > q) ? q : rem[i];
+            sim_print_gantt_block(pids[i], slice);
+            t += slice;
+            rem[i] -= slice;
+            if (rem[i] == 0) {
+                finish[i] = t;
+                done++;
+            }
+            if (!sim_step_pause(mode)) return;
+        }
+    }
+    serial_puts("\n\n");
+    wsum = 0; tsum = 0;
+    for (int i = 0; i < n; ++i) {
+        tsum += finish[i];
+        wsum += (finish[i] - burst[i]);
+    }
+    awt[3] = ((uint64_t)wsum * 100ULL) / (uint64_t)n;
+    atat[3] = ((uint64_t)tsum * 100ULL) / (uint64_t)n;
+
+    uint64_t best_awt = awt[0];
+    for (int i = 1; i < 4; ++i) {
+        if (awt[i] < best_awt) best_awt = awt[i];
+    }
+
+    const char *names[4] = {"FCFS      ", "SJF       ", "PRIORITY  ", "RR        "};
+    serial_puts("\033[1;36m+------------+----------+----------+\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m \033[1;37mALGORITHM \033[0m \033[1;36m|\033[0m \033[1;37mAVG WAIT\033[0m \033[1;36m|\033[0m \033[1;37mAVG TAT \033[0m \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m+------------+----------+----------+\033[0m\n");
+    for (int i = 0; i < 4; ++i) {
+        bool is_best = (awt[i] == best_awt);
+        serial_puts("\033[1;36m|\033[0m ");
+        if (is_best) serial_puts("\033[1;32m");
+        serial_puts(names[i]);
+        if (is_best) serial_puts("\033[0m");
+        serial_puts(" \033[1;36m|\033[0m  ");
+        if (is_best) serial_puts("\033[1;32m");
+        sim_put_fixed2(awt[i]);
+        serial_puts(is_best ? "*\033[0m  " : "   ");
+        serial_puts("\033[1;36m|\033[0m  ");
+        if (is_best) serial_puts("\033[1;32m");
+        sim_put_fixed2(atat[i]);
+        if (is_best) serial_puts("\033[0m");
+        serial_puts("   \033[1;36m|\033[0m\n");
+    }
+    serial_puts("\033[1;36m+------------+----------+----------+\033[0m\n");
+}
+
+static void sim_print_frames(const int *f, int nframes, bool hit)
+{
+    for (int i = 0; i < nframes; ++i) {
+        if (f[i] < 0) serial_puts("- ");
+        else { put_dec((uint64_t)f[i]); serial_puts(" "); }
+    }
+    if (nframes == 3) serial_puts("  ");
+    serial_puts(hit ? "\033[1;32m[H]\033[0m" : "\033[1;31m[F]\033[0m");
+}
+
+static void cmd_pagesim(const char *arg)
+{
+    if (arg != NULL && s_eq(arg, "belady")) {
+        const int refs[12] = {1, 2, 3, 4, 1, 2, 5, 1, 2, 3, 4, 5};
+        int f3[3] = {-1, -1, -1};
+        int f4[4] = {-1, -1, -1, -1};
+        int ptr3 = 0, ptr4 = 0, flt3 = 0, flt4 = 0;
+
+        serial_puts("\033[1;36m[ PAGE REPLACEMENT :: BELADY'S ANOMALY DEMO ]\033[0m\n");
+        serial_puts("Ref String: 1 2 3 4 1 2 5 1 2 3 4 5 (FIFO: 3 Frames vs 4 Frames)\n");
+        int mode = sim_prompt_mode();
+        if (mode < 0) return;
+
+        serial_puts("\033[1;36m+-----+--------------+--------------+\033[0m\n");
+        serial_puts("\033[1;36m|\033[0m \033[1;37mREF\033[0m \033[1;36m|\033[0m \033[1;37mFIFO (3 FRM)\033[0m \033[1;36m|\033[0m \033[1;37mFIFO (4 FRM)\033[0m \033[1;36m|\033[0m\n");
+        serial_puts("\033[1;36m+-----+--------------+--------------+\033[0m\n");
+
+        for (int s = 0; s < 12; ++s) {
+            int page = refs[s];
+            bool h3 = false, h4 = false;
+            for (int i = 0; i < 3; ++i) if (f3[i] == page) h3 = true;
+            if (!h3) { f3[ptr3] = page; ptr3 = (ptr3 + 1) % 3; flt3++; }
+            for (int i = 0; i < 4; ++i) if (f4[i] == page) h4 = true;
+            if (!h4) { f4[ptr4] = page; ptr4 = (ptr4 + 1) % 4; flt4++; }
+
+            serial_puts("\033[1;36m|\033[0m  ");
+            put_dec((uint64_t)page);
+            serial_puts("  \033[1;36m|\033[0m ");
+            sim_print_frames(f3, 3, h3);
+            serial_puts("  \033[1;36m|\033[0m ");
+            sim_print_frames(f4, 4, h4);
+            serial_puts("  \033[1;36m|\033[0m\n");
+            if (!sim_step_pause(mode)) return;
+        }
+        serial_puts("\033[1;36m+-----+--------------+--------------+\033[0m\n");
+        serial_puts("\033[1;33mANOMALY DETECTED:\033[0m 3 Frames = \033[1;32m");
+        put_dec((uint64_t)flt3);
+        serial_puts(" faults\033[0m  vs  4 Frames = \033[1;31m");
+        put_dec((uint64_t)flt4);
+        serial_puts(" faults\033[0m (+1 fault with MORE RAM!)\n");
+        return;
+    }
+
+    int nf = sim_parse_int(arg, 3, 3, 4);
+    const int refs[12] = {7, 0, 1, 2, 0, 3, 0, 4, 2, 3, 0, 3};
+    int fifo[4] = {-1, -1, -1, -1};
+    int lru[4]  = {-1, -1, -1, -1};
+    int lru_t[4] = {0, 0, 0, 0};
+    int opt[4]  = {-1, -1, -1, -1};
+    int f_ptr = 0, f_flt = 0, l_flt = 0, o_flt = 0;
+
+    serial_puts("\033[1;36m[ PAGE REPLACEMENT SIMULATOR (");
+    put_dec((uint64_t)nf);
+    serial_puts(" Frames) ]\033[0m\n");
+    serial_puts("Ref String: 7 0 1 2 0 3 0 4 2 3 0 3  (Try: 'pagesim 4' or 'pagesim belady')\n");
+    int mode = sim_prompt_mode();
+    if (mode < 0) return;
+
+    serial_puts("\033[1;36m+-----+--------------+--------------+--------------+\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m \033[1;37mREF\033[0m \033[1;36m|\033[0m \033[1;37mFIFO        \033[0m \033[1;36m|\033[0m \033[1;37mLRU         \033[0m \033[1;36m|\033[0m \033[1;37mOPTIMAL     \033[0m \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m+-----+--------------+--------------+--------------+\033[0m\n");
+
+    for (int s = 0; s < 12; ++s) {
+        int page = refs[s];
+
+        /* FIFO */
+        bool fh = false;
+        for (int i = 0; i < nf; ++i) if (fifo[i] == page) fh = true;
+        if (!fh) { fifo[f_ptr] = page; f_ptr = (f_ptr + 1) % nf; f_flt++; }
+
+        /* LRU */
+        bool lh = false;
+        for (int i = 0; i < nf; ++i) {
+            if (lru[i] == page) { lh = true; lru_t[i] = s + 1; break; }
+        }
+        if (!lh) {
+            int vic = 0;
+            for (int i = 1; i < nf; ++i) {
+                if (lru_t[i] < lru_t[vic]) vic = i;
+            }
+            lru[vic] = page;
+            lru_t[vic] = s + 1;
+            l_flt++;
+        }
+
+        /* Optimal */
+        bool oh = false;
+        for (int i = 0; i < nf; ++i) if (opt[i] == page) oh = true;
+        if (!oh) {
+            int vic = -1;
+            for (int i = 0; i < nf; ++i) {
+                if (opt[i] < 0) { vic = i; break; }
+            }
+            if (vic < 0) {
+                int farthest = -1;
+                for (int i = 0; i < nf; ++i) {
+                    int next_use = 999;
+                    for (int k = s + 1; k < 12; ++k) {
+                        if (refs[k] == opt[i]) { next_use = k; break; }
+                    }
+                    if (next_use > farthest) { farthest = next_use; vic = i; }
+                }
+            }
+            opt[vic] = page;
+            o_flt++;
+        }
+
+        serial_puts("\033[1;36m|\033[0m  ");
+        put_dec((uint64_t)page);
+        serial_puts("  \033[1;36m|\033[0m ");
+        sim_print_frames(fifo, nf, fh);
+        serial_puts("  \033[1;36m|\033[0m ");
+        sim_print_frames(lru, nf, lh);
+        serial_puts("  \033[1;36m|\033[0m ");
+        sim_print_frames(opt, nf, oh);
+        serial_puts("  \033[1;36m|\033[0m\n");
+        if (!sim_step_pause(mode)) return;
+    }
+
+    serial_puts("\033[1;36m+-----+--------------+--------------+--------------+\033[0m\n");
+    serial_puts("Faults -> FIFO: \033[1;31m");
+    put_dec((uint64_t)f_flt);
+    serial_puts("\033[0m | LRU: \033[1;33m");
+    put_dec((uint64_t)l_flt);
+    serial_puts("\033[0m | OPTIMAL: \033[1;32m");
+    put_dec((uint64_t)o_flt);
+    serial_puts("\033[0m (out of 12 refs)\n");
+}
+
 static void cmd_verify(void)
 {
     serial_puts("\033[1;36m+==================================================+\033[0m\n");
-    serial_puts("\033[1;36m|\033[0m      \033[1;37mMinKernel M0-M11 Full System Audit\033[0m          \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m      \033[1;37mMinKernel x86_64 Full System Audit\033[0m          \033[1;36m|\033[0m\n");
     serial_puts("\033[1;36m+==================================================+\033[0m\n");
     size_t frames_before = pmm_free_frame_count();
 
@@ -2357,7 +2715,7 @@ static void cmd_verify(void)
     size_t leaked = (frames_before > frames_after) ? (frames_before - frames_after) : 0;
 
     serial_puts("\033[1;36m+==================================================+\033[0m\n");
-    serial_puts("\033[1;36m|\033[0m        \033[1;32mMinKernel M0-M11 Full Audit Complete\033[0m      \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m        \033[1;32mMinKernel x86_64 Full Audit Complete\033[0m      \033[1;36m|\033[0m\n");
     serial_puts("\033[1;36m|\033[0m  Suites: \033[1;32m7/7 RAN\033[0m     |  Frame Delta: ");
     put_dec(leaked);
     serial_puts(" leaked   \033[1;36m|\033[0m\n");
@@ -2601,6 +2959,10 @@ static void execute_line(char *line)
         cmd_tree(arg1);
     } else if (s_eq(line, "verify")) {
         cmd_verify();
+    } else if (s_eq(line, "schedsim")) {
+        cmd_schedsim(arg1);
+    } else if (s_eq(line, "pagesim")) {
+        cmd_pagesim(arg1);
     } else if (s_eq(line, "proctest")) {
         cmd_proctest();
     } else if (s_eq(line, "m8test")) {
