@@ -63,6 +63,7 @@ C_SRCS := \
 	src/ipc/pipe.c \
 	src/sched/sched.c \
 	src/sync/sync.c \
+	src/sync/banker.c \
 	src/fs/vfs.c \
 	src/exec/elf.c \
 	src/shell/kshell.c \
@@ -137,7 +138,7 @@ run: $(KERNEL_ISO)
 		-serial mon:stdio \
 		-display none \
 		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-		-no-reboot
+		-no-reboot; status=$$?; [ $$status -eq 1 ] && exit 0 || exit $$status
 
 clean:
 	rm -rf $(BUILD_DIR)
