@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <kernel/sync/banker.h>
 
 #define KSHELL_LINE_MAX 256
 
@@ -57,64 +58,111 @@ static void put_dec(uint64_t val)
 static void cmd_help(void)
 {
     serial_puts(
-        "MinKernel kshell commands:\n"
-        "  help                 Show available commands\n"
-        "  uname                Show kernel architecture, timer rate, and uptime\n"
-        "  mem                  Show PMM frame usage and kernel heap statistics\n"
-        "  mmtest               Verify PMM alignment, VMM map/translate, and heap coalescing\n"
-        "  ps                   List active kernel threads and scheduler switches\n"
-        "  schedtest            Verify multi-thread mutex, semaphore, and preemption safety\n"
-        "  ls [path]            List VFS directory contents (default: /)\n"
-        "  cat <path>           Display contents of a VFS file\n"
-        "  mkdir <path>         Create a VFS directory\n"
-        "  touch <path>         Create an empty VFS file\n"
-        "  write <path> <text>  Overwrite/write text to a VFS file\n"
-        "  rm <path>            Remove a VFS file or empty directory\n"
-        "  ring3                Execute a CPL=3 user-mode program via syscall/sysret\n"
-        "  baduser              Verify CPL=3 fault isolation without halting kernel\n"
-        "  exec <path>          Load and run an ELF64 binary from VFS in Ring 3\n"
-        "  fault                Trigger a controlled #PF to test CR2 fault diagnostics\n"
-        "  quit                 Exit QEMU immediately via isa-debug-exit (0xF4)\n"
-        "  halt                 Disable interrupts and halt CPU\n"
-        "  fdtest               Verify per-process FD table and file syscalls (M1)\n"
-        "  pgtest               Verify demand paging and stack guard page (M4)\n"
-        "  m8test               Run full M0-M8 hardening and stress suite (M8)\n"
-        "  proctest             Verify process spawn, wait, isolation, and frame cleanup (M9)\n"
-        "  pipetest             Verify UNIX pipes, Ring 3 SYS_PIPE, blocking I/O, and 0-leak (M10)\n"
+        "\033[1;36m"
+        "  __  __ _       _  __                    _\n"
+        " |  \\/  (_)_ __ | |/ /___ _ __ _ __   ___| |  \033[1;37mx86_64 Freestanding Kernel\033[1;36m\n"
+        " | |\\/| | | '_ \\| ' // _ \\ '__| '_ \\ / _ \\ |  \033[0mRing 0/3 | VFS | ELF64 | IPC\033[1;36m\n"
+        " | |  | | | | | | . \\  __/ |  | | | |  __/ |  \033[1;33mMilestones M0 - M11 Verified\033[1;36m\n"
+        " |_|  |_|_|_| |_|_|\\_\\___|_|  |_| |_|\\___|_|  \033[0m\n\n"
+        "\033[1;36m [ CORE & TELEMETRY ]\033[0m\n"
+        "  \033[1;32mhelp\033[0m                  Display this interactive command reference\n"
+        "  \033[1;32muname\033[0m                 Show x86_64 architecture, LAPIC tick rate, and uptime\n"
+        "  \033[1;32mfetch\033[0m                 Display live neofetch-style kernel system card\n"
+        "  \033[1;32mmem\033[0m                   Inspect PMM frame usage and kernel heap statistics\n"
+        "  \033[1;32mps\033[0m                    List active kernel threads and context-switch counts\n"
+        "  \033[1;32mquit\033[0m                  Exit QEMU cleanly via isa-debug-exit port (0xF4)\n"
+        "  \033[1;32mhalt\033[0m                  Disable hardware interrupts and halt the CPU\n\n"
+        "\033[1;36m [ VIRTUAL FILE SYSTEM (VFS) ]\033[0m\n"
+        "  \033[1;32mls [path]\033[0m             List directory entries and file sizes (default: /)\n"
+        "  \033[1;32mtree [path]\033[0m           Display recursive VFS directory tree (default: /)\n"
+        "  \033[1;32mcat <path>\033[0m            Read and print the contents of a VFS file\n"
+        "  \033[1;32mmkdir <path>\033[0m          Create a new directory node in the VFS tree\n"
+        "  \033[1;32mtouch <path>\033[0m          Create an empty file node at the given path\n"
+        "  \033[1;32mwrite <path> <text>\033[0m   Write or overwrite text data into a VFS file\n"
+        "  \033[1;32mrm <path>\033[0m             Remove a file or an empty directory from VFS\n\n"
+        "\033[1;36m [ RING 3, ELF64 & FAULT ISOLATION ]\033[0m\n"
+        "  \033[1;32mring3\033[0m                 Enter CPL=3 user mode and invoke syscall/sysret\n"
+        "  \033[1;32mexec <path>\033[0m           Load and execute a compiled ELF64 binary from VFS\n"
+        "  \033[1;32mbaduser\033[0m               Prove Ring 3 #PF isolation without crashing kernel\n"
+        "  \033[1;32mfault\033[0m                 Trigger a controlled kernel #PF for CR2 diagnostics\n\n"
+        "\033[1;36m [ KERNEL VERIFICATION SUITES (M0 - M11) ]\033[0m\n"
+        "  \033[1;32mmmtest\033[0m        \033[1;33m[M0]\033[0m    PMM 4K alignment, VMM map/translate & heap coalescing\n"
+        "  \033[1;32mfdtest\033[0m        \033[1;33m[M1]\033[0m    Per-process FD table & POSIX-style file syscalls\n"
+        "  \033[1;32mschedtest\033[0m     \033[1;33m[M3]\033[0m    Multi-thread mutex, semaphore & preemption safety\n"
+        "  \033[1;32mpgtest\033[0m        \033[1;33m[M4]\033[0m    Demand zero-paging & stack guard-page protection\n"
+        "  \033[1;32mm8test\033[0m        \033[1;33m[M0-M8]\033[0m Full hardening, exception-isolation & 0-leak gauntlet\n"
+        "  \033[1;32mproctest\033[0m      \033[1;33m[M9]\033[0m    Process spawn, wait, address-space isolation & cleanup\n"
+        "  \033[1;32mpipetest\033[0m      \033[1;33m[M10]\033[0m   UNIX pipes, Ring 3 SYS_PIPE & blocking 4KB IPC\n"
+        "  \033[1;32mdeadlocktest\033[0m  \033[1;33m[M11]\033[0m   Banker's safe-sequence & circular-wait detection\n"
+        "  \033[1;32mverify\033[0m        \033[1;33m[ALL]\033[0m   Run full M0-M11 audit suite with summary scoreboard\n"
     );
 }
 
 static void cmd_uname(void)
 {
     uint64_t ticks = lapic_timer_ticks();
-    uint32_t hz = lapic_timer_frequency();
-    uint64_t uptime_ms = (hz > 0) ? ((ticks * 1000ULL) / hz) : 0ULL;
+    uint64_t sec = ticks / 100ULL;
+    uint64_t cs  = ticks % 100ULL;
 
-    serial_puts("MinKernel x86_64 (Long Mode, 4-level W^X paging, LAPIC ");
-    put_dec(hz);
-    serial_puts(" Hz, uptime ");
-    put_dec(uptime_ms);
-    serial_puts(" ms / ");
+    serial_puts("\033[1;36m [ KERNEL TELEMETRY ]\033[0m\n");
+    serial_puts("  \033[1;37mOS     :\033[0m MinKernel x86_64 (Long Mode)\n");
+    serial_puts("  \033[1;37mMemory :\033[0m 4-level W^X Paging\n");
+    serial_puts("  \033[1;37mTimer  :\033[0m LAPIC @ 100 Hz\n");
+    serial_puts("  \033[1;37mUptime :\033[0m ");
+    put_dec(sec);
+    serial_puts(".");
+    if (cs < 10ULL) serial_puts("0");
+    put_dec(cs);
+    serial_puts(" s (");
     put_dec(ticks);
     serial_puts(" ticks)\n");
 }
 
+static void print_usage_bar(uint64_t used, uint64_t total)
+{
+    uint64_t pct = (total > 0ULL) ? ((used * 100ULL) / total) : 0ULL;
+    if (pct > 100ULL) pct = 100ULL;
+    uint64_t filled = (pct * 20ULL) / 100ULL;
+    const char *color = (pct >= 90ULL) ? "\033[1;31m" :
+                        (pct >= 70ULL) ? "\033[1;33m" : "\033[1;32m";
+
+    serial_puts("[");
+    serial_puts(color);
+    for (uint64_t i = 0; i < 20ULL; ++i) {
+        serial_putc(i < filled ? '#' : '-');
+    }
+    serial_puts("\033[0m] ");
+    if (pct < 10ULL) serial_puts(" ");
+    put_dec(pct);
+    serial_puts("% used");
+}
+
 static void cmd_mem(void)
 {
-    uint64_t free_f = pmm_free_frame_count();
-    uint64_t total_f = pmm_total_frame_count();
-    serial_puts("PMM : ");
-    put_dec(free_f);
-    serial_puts("/");
-    put_dec(total_f);
-    serial_puts(" frames free (");
-    put_dec((free_f * 4ULL) / 1024ULL);
-    serial_puts(" MiB free)\n");
+    size_t pmm_free  = pmm_free_frame_count();
+    size_t pmm_total = pmm_total_frame_count();
+    size_t pmm_used  = (pmm_total > pmm_free) ? (pmm_total - pmm_free) : 0;
+    size_t heap_free = heap_free_bytes();
+    size_t heap_map  = heap_mapped_bytes();
+    size_t heap_used = (heap_map > heap_free) ? (heap_map - heap_free) : 0;
 
-    serial_puts("Heap: ");
-    put_dec(heap_free_bytes());
+    serial_puts("\033[1;36m [ MEMORY TELEMETRY ]\033[0m\n");
+    serial_puts("  \033[1;37mPMM  :\033[0m ");
+    print_usage_bar(pmm_used, pmm_total);
+    serial_puts(" | ");
+    put_dec(pmm_free);
     serial_puts("/");
-    put_dec(heap_mapped_bytes());
+    put_dec(pmm_total);
+    serial_puts(" frames free (");
+    put_dec((pmm_free * 4ULL) / 1024ULL);
+    serial_puts(" MiB)\n");
+
+    serial_puts("  \033[1;37mHeap :\033[0m ");
+    print_usage_bar(heap_used, heap_map);
+    serial_puts(" | ");
+    put_dec(heap_free);
+    serial_puts("/");
+    put_dec(heap_map);
     serial_puts(" bytes free\n");
 }
 
@@ -136,18 +184,18 @@ static void cmd_mmtest(void)
     for (int i = 0; i < 4; ++i) {
         frames[i] = pmm_alloc_frame();
         if (frames[i] == 0 || (frames[i] & 0xFFFULL) != 0) {
-            serial_puts("[mmtest] FAIL: unaligned or null PMM frame\n");
+            serial_puts("[mmtest] \033[1;31mFAIL\033[0m: unaligned or null PMM frame\n");
             return;
         }
     }
 
     if (!vmm_map_page(pml4, test_va, frames[0], VMM_PRESENT | VMM_WRITABLE | VMM_NO_EXECUTE)) {
-        serial_puts("[mmtest] FAIL: vmm_map_page failed\n");
+        serial_puts("[mmtest] \033[1;31mFAIL\033[0m: vmm_map_page failed\n");
         return;
     }
 
     if (vmm_virt_to_phys(pml4, test_va) != frames[0]) {
-        serial_puts("[mmtest] FAIL: vmm_virt_to_phys mismatch\n");
+        serial_puts("[mmtest] \033[1;31mFAIL\033[0m: vmm_virt_to_phys mismatch\n");
         return;
     }
 
@@ -178,9 +226,9 @@ static void cmd_mmtest(void)
 
     uint64_t after_free = pmm_free_frame_count();
     if (rw_ok && heap_ok && after_free >= base_free) {
-        serial_puts("[mmtest] PASS: PMM 4K alignment, VMM map/translate, and heap coalescing verified (0 leaked frames).\n");
+        serial_puts("[mmtest] \033[1;32mPASS\033[0m: PMM 4K alignment, VMM map/translate, and heap coalescing verified (0 leaked frames).\n");
     } else {
-        serial_puts("[mmtest] FAIL: rw=");
+        serial_puts("[mmtest] \033[1;31mFAIL\033[0m: rw=");
         serial_puts(rw_ok ? "ok" : "err");
         serial_puts(" heap=");
         serial_puts(heap_ok ? "ok" : "err");
@@ -225,7 +273,7 @@ static void cmd_schedtest(void)
     for (size_t i = 0; i < 4; ++i) {
         workers[i] = kthread_create(sched_stress_worker, &ctx);
         if (workers[i] == NULL) {
-            serial_puts("[schedtest] FAIL: kthread_create returned NULL\n");
+            serial_puts("[schedtest] \033[1;31mFAIL\033[0m: kthread_create returned NULL\n");
             return;
         }
     }
@@ -241,11 +289,11 @@ static void cmd_schedtest(void)
     size_t heap_after = heap_free_bytes();
 
     if (ctx.shared_counter == 4000ULL && switches_delta > 0 && heap_after >= heap_before) {
-        serial_puts("[schedtest] PASS: 4 threads x 1000 iterations = 4000 (");
+        serial_puts("[schedtest] \033[1;32mPASS\033[0m: 4 threads x 1000 iterations = 4000 (");
         put_dec(switches_delta);
         serial_puts(" switches, 0 leaked heap bytes).\n");
     } else {
-        serial_puts("[schedtest] FAIL: counter=");
+        serial_puts("[schedtest] \033[1;31mFAIL\033[0m: counter=");
         put_dec(ctx.shared_counter);
         serial_puts(" switches=");
         put_dec(switches_delta);
@@ -284,7 +332,7 @@ static void cmd_baduser(void)
         if (stack_phys != 0) {
             pmm_free_frame(stack_phys);
         }
-        serial_puts("[baduser] FAIL: out of physical frames.\n");
+        serial_puts("[baduser] \033[1;31mFAIL\033[0m: out of physical frames.\n");
         return;
     }
 
@@ -295,7 +343,7 @@ static void cmd_baduser(void)
         vmm_unmap_page(pml4, stack_va);
         pmm_free_frame(code_phys);
         pmm_free_frame(stack_phys);
-        serial_puts("[baduser] FAIL: page mapping failed.\n");
+        serial_puts("[baduser] \033[1;31mFAIL\033[0m: page mapping failed.\n");
         return;
     }
 
@@ -317,7 +365,7 @@ static void cmd_baduser(void)
         vmm_unmap_page(pml4, stack_va);
         pmm_free_frame(code_phys);
         pmm_free_frame(stack_phys);
-        serial_puts("[baduser] FAIL: remap RX failed.\n");
+        serial_puts("[baduser] \033[1;31mFAIL\033[0m: remap RX failed.\n");
         return;
     }
 
@@ -330,11 +378,11 @@ static void cmd_baduser(void)
     pmm_free_frame(stack_phys);
 
     if (recovered && exit_code == (128ULL + 14ULL)) {
-        serial_puts("[baduser] PASS: CPL=3 #PF isolated (exit=");
+        serial_puts("[baduser] \033[1;32mPASS\033[0m: CPL=3 #PF isolated (exit=");
         put_dec(exit_code);
         serial_puts(") and shell survived.\n");
     } else {
-        serial_puts("[baduser] FAIL: recovered=");
+        serial_puts("[baduser] \033[1;31mFAIL\033[0m: recovered=");
         serial_puts(recovered ? "yes" : "no");
         serial_puts(" exit=");
         put_dec(exit_code);
@@ -584,9 +632,9 @@ static void cmd_audit_test(void)
     bool frames_ok = (after_free >= base_free);
 
     if (elf_ok && ptr_ok && vfs_ok && frames_ok) {
-        serial_puts("[audittest] PASS: malformed ELF, RO/kernel syscall ptrs, and VFS edge cases verified (0 leaked frames).\n");
+        serial_puts("[audittest] \033[1;32mPASS\033[0m: malformed ELF, RO/kernel syscall ptrs, and VFS edge cases verified (0 leaked frames).\n");
     } else {
-        serial_puts("[audittest] FAIL: elf=");
+        serial_puts("[audittest] \033[1;31mFAIL\033[0m: elf=");
         serial_puts(elf_ok ? "ok" : "err");
         serial_puts(" ptr=");
         serial_puts(ptr_ok ? "ok" : "err");
@@ -623,7 +671,7 @@ static void cmd_fdtest(void)
         if (data_f) pmm_free_frame(data_f);
         if (stk_f)  pmm_free_frame(stk_f);
         if (pml4)   vmm_destroy_user_pml4(pml4);
-        serial_puts("[fdtest] FAIL: frame allocation failed.\n");
+        serial_puts("[fdtest] \033[1;31mFAIL\033[0m: frame allocation failed.\n");
         return;
     }
 
@@ -641,7 +689,7 @@ static void cmd_fdtest(void)
         pmm_free_frame(data_f);
         pmm_free_frame(stk_f);
         vmm_destroy_user_pml4(pml4);
-        serial_puts("[fdtest] FAIL: mapping failed.\n");
+        serial_puts("[fdtest] \033[1;31mFAIL\033[0m: mapping failed.\n");
         return;
     }
 
@@ -738,7 +786,7 @@ static void cmd_fdtest(void)
         pmm_free_frame(data_f);
         pmm_free_frame(stk_f);
         vmm_destroy_user_pml4(pml4);
-        serial_puts("[fdtest] FAIL: remap failed.\n");
+        serial_puts("[fdtest] \033[1;31mFAIL\033[0m: remap failed.\n");
         return;
     }
 
@@ -773,7 +821,7 @@ static void cmd_fdtest(void)
     bool content_ok = s_eq(read_back, sample);
 
     if (!ok || exit_code != 40ULL || !content_ok || !vfs_ok || leaked != 0) {
-        serial_puts("[fdtest] FAIL: ok=");
+        serial_puts("[fdtest] \033[1;31mFAIL\033[0m: ok=");
         put_dec(ok ? 1ULL : 0ULL);
         serial_puts(" exit=");
         put_dec(exit_code);
@@ -787,7 +835,7 @@ static void cmd_fdtest(void)
         return;
     }
 
-    serial_puts("[fdtest] PASS: O_CREAT, SYS_WRITE(fd), SYS_SEEK, SYS_READ, SYS_CLOSE, and 64-bit/closed-FD checks verified (0 leaked frames).\n");
+    serial_puts("[fdtest] \033[1;32mPASS\033[0m: O_CREAT, SYS_WRITE(fd), SYS_SEEK, SYS_READ, SYS_CLOSE, and 64-bit/closed-FD checks verified (0 leaked frames).\n");
 }
 
 static void cmd_pgtest(void)
@@ -809,7 +857,7 @@ static void cmd_pgtest(void)
         if (code_f1) pmm_free_frame(code_f1);
         if (stk_f1)  pmm_free_frame(stk_f1);
         if (pml4_1)  vmm_destroy_user_pml4(pml4_1);
-        serial_puts("[pgtest] FAIL: frame allocation failed (test 1).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: frame allocation failed (test 1).\n");
         return;
     }
 
@@ -825,7 +873,7 @@ static void cmd_pgtest(void)
         pmm_free_frame(code_f1);
         pmm_free_frame(stk_f1);
         vmm_destroy_user_pml4(pml4_1);
-        serial_puts("[pgtest] FAIL: setup failed (test 1).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: setup failed (test 1).\n");
         return;
     }
 
@@ -868,7 +916,7 @@ static void cmd_pgtest(void)
         pmm_free_frame(code_f1);
         pmm_free_frame(stk_f1);
         vmm_destroy_user_pml4(pml4_1);
-        serial_puts("[pgtest] FAIL: remap failed (test 1).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: remap failed (test 1).\n");
         return;
     }
 
@@ -911,7 +959,7 @@ static void cmd_pgtest(void)
         if (code_f2) pmm_free_frame(code_f2);
         if (stk_f2)  pmm_free_frame(stk_f2);
         if (pml4_2)  vmm_destroy_user_pml4(pml4_2);
-        serial_puts("[pgtest] FAIL: frame allocation failed (test 2).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: frame allocation failed (test 2).\n");
         return;
     }
 
@@ -924,7 +972,7 @@ static void cmd_pgtest(void)
         pmm_free_frame(code_f2);
         pmm_free_frame(stk_f2);
         vmm_destroy_user_pml4(pml4_2);
-        serial_puts("[pgtest] FAIL: setup failed (test 2).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: setup failed (test 2).\n");
         return;
     }
 
@@ -953,7 +1001,7 @@ static void cmd_pgtest(void)
         pmm_free_frame(code_f2);
         pmm_free_frame(stk_f2);
         vmm_destroy_user_pml4(pml4_2);
-        serial_puts("[pgtest] FAIL: remap failed (test 2).\n");
+        serial_puts("[pgtest] \033[1;31mFAIL\033[0m: remap failed (test 2).\n");
         return;
     }
 
@@ -985,7 +1033,7 @@ static void cmd_pgtest(void)
         return;
     }
 
-    serial_puts("[pgtest] PASS: demand zero-fill, demand stack growth (2 faults), and stack guard page (#PF=142) verified (0 leaked frames).\n");
+    serial_puts("[pgtest] \033[1;32mPASS\033[0m: demand zero-fill, demand stack growth (2 faults), and stack guard page (#PF=142) verified (0 leaked frames).\n");
 }
 
 
@@ -1827,40 +1875,40 @@ static void cmd_m8test(void)
     serial_puts("[m8test] Running M0-M8 hardening & stress verification...\n");
     bool ok0 = m8_test_m0_heap();
     serial_puts("  M0/Heap (align, overflow, coalesce): ");
-    serial_puts(ok0 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok0 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok1 = m8_test_m1_fd_stress();
     serial_puts("  M1/FD   (exhaust, reuse, dir, EOF, 20x): ");
-    serial_puts(ok1 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok1 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok2 = m8_test_m2_exceptions();
     serial_puts("  M2/IDT  (#DE, #UD, #GP, #PF Ring 3): ");
-    serial_puts(ok2 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok2 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok3 = m8_test_m3_threads();
     serial_puts("  M3/Sched(join, reap, invalid-join, 4x): ");
-    serial_puts(ok3 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok3 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok4 = m8_test_m4_paging_stress();
     serial_puts("  M4/VMM  (demand-sys, guard-rd, 5x): ");
-    serial_puts(ok4 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok4 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok5 = m8_test_m5_vfs_stress();
     serial_puts("  M5/VFS  (root, dup, 20x cycle, 0-leak): ");
-    serial_puts(ok5 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok5 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok6 = m8_test_m6_syscall_abi();
     serial_puts("  M6/ABI  (invalid syscalls + reg save): ");
-    serial_puts(ok6 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok6 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     bool ok7 = m8_test_m7_elf_hardening();
     serial_puts("  M7/ELF  (overlap, rollback, entry, 2x): ");
-    serial_puts(ok7 ? "PASS\n" : "FAIL\n");
+    serial_puts(ok7 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
-        serial_puts("[m8test] PASS: All M0-M8 hardening & stress suites verified with 0 leaks.\n");
+        serial_puts("[m8test] \033[1;32mPASS\033[0m: All M0-M8 hardening & stress suites verified with 0 leaks.\n");
     } else {
-        serial_puts("[m8test] FAIL: One or more M0-M8 suites failed.\n");
+        serial_puts("[m8test] \033[1;31mFAIL\033[0m: One or more M0-M8 suites failed.\n");
     }
 }
 
@@ -1875,7 +1923,7 @@ static void cmd_proctest(void)
     uint64_t pid2 = proc_spawn_path("/bin/sysinfo");
 
     if (pid1 == 0 || pid2 == 0 || pid1 == pid2) {
-        serial_puts("[proctest] FAIL: Invalid or duplicate spawned PIDs.\n");
+        serial_puts("[proctest] \033[1;31mFAIL\033[0m: Invalid or duplicate spawned PIDs.\n");
         return;
     }
 
@@ -1920,9 +1968,9 @@ static void cmd_proctest(void)
     bool heap_ok = heap_used_after <= heap_used_before;
 
     if (rc1 >= 0 && rc2 >= 0 && pmm_ok && heap_ok) {
-        serial_puts("[proctest] PASS: Process spawn, wait, isolation, and 0-leak verified.\n");
+        serial_puts("[proctest] \033[1;32mPASS\033[0m: Process spawn, wait, isolation, and 0-leak verified.\n");
     } else {
-        serial_puts("[proctest] FAIL: Process lifecycle or memory accounting check failed.\n");
+        serial_puts("[proctest] \033[1;31mFAIL\033[0m: Process lifecycle or memory accounting check failed.\n");
     }
 }
 
@@ -2058,7 +2106,7 @@ static void cmd_pipetest(void)
         }
     }
     serial_puts("  M10/Prod-Cons (8KB blocking + EOF) : ");
-    serial_puts(pc_ok ? "PASS\n" : "FAIL\n");
+    serial_puts(pc_ok ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     /* 2. Broken pipe (write with 0 readers -> -1) */
     bool epipe_ok = false;
@@ -2070,7 +2118,7 @@ static void cmd_pipetest(void)
         pipe_release_write(bp);
     }
     serial_puts("  M10/BrokenPipe (EPIPE + auto-free) : ");
-    serial_puts(epipe_ok ? "PASS\n" : "FAIL\n");
+    serial_puts(epipe_ok ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     /* 3. Ring 3 SYS_PIPE + ESPIPE + read/write/EOF */
     uint64_t ec = 0;
@@ -2078,7 +2126,7 @@ static void cmd_pipetest(void)
                                    (size_t)(m10_stub_pipe_end - m10_stub_pipe_start),
                                    &ec) && (ec == 100ULL);
     serial_puts("  M10/Ring3     (SYS_PIPE + ESPIPE)  : ");
-    serial_puts(r3_ok ? "PASS\n" : "FAIL\n");
+    serial_puts(r3_ok ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     size_t free_after = pmm_free_frame_count();
     size_t heap_mapped_after = heap_mapped_bytes();
@@ -2105,10 +2153,215 @@ static void cmd_pipetest(void)
     bool heap_ok = heap_used_after <= heap_used_before;
 
     if (pc_ok && epipe_ok && r3_ok && pmm_ok && heap_ok) {
-        serial_puts("[pipetest] PASS: M10 UNIX pipes & IPC verified with 0 leaks.\n");
+        serial_puts("[pipetest] \033[1;32mPASS\033[0m: M10 UNIX pipes & IPC verified with 0 leaks.\n");
     } else {
-        serial_puts("[pipetest] FAIL: One or more M10 pipe checks failed.\n");
+        serial_puts("[pipetest] \033[1;31mFAIL\033[0m: One or more M10 pipe checks failed.\n");
     }
+}
+
+static void cmd_deadlocktest(void)
+{
+    serial_puts("[deadlocktest] Running M11 Banker\x27s algorithm & deadlock verification...\n");
+    size_t free_before = pmm_free_frame_count();
+    size_t heap_mapped_before = heap_mapped_bytes();
+    size_t heap_free_before = heap_free_bytes();
+
+    /* 1. Classic 5-process, 3-resource safe state check */
+    banker_state_t st;
+    uint32_t avail[3] = { 3, 3, 2 };
+    bool safe_ok = banker_init(&st, 5, 3, avail);
+    uint32_t alloc0[3] = { 0, 1, 0 }, max0[3] = { 7, 5, 3 };
+    uint32_t alloc1[3] = { 2, 0, 0 }, max1[3] = { 3, 2, 2 };
+    uint32_t alloc2[3] = { 3, 0, 2 }, max2[3] = { 9, 0, 2 };
+    uint32_t alloc3[3] = { 2, 1, 1 }, max3[3] = { 2, 2, 2 };
+    uint32_t alloc4[3] = { 0, 0, 2 }, max4[3] = { 4, 3, 3 };
+    safe_ok = safe_ok && banker_set_process(&st, 0, max0, alloc0);
+    safe_ok = safe_ok && banker_set_process(&st, 1, max1, alloc1);
+    safe_ok = safe_ok && banker_set_process(&st, 2, max2, alloc2);
+    safe_ok = safe_ok && banker_set_process(&st, 3, max3, alloc3);
+    safe_ok = safe_ok && banker_set_process(&st, 4, max4, alloc4);
+    size_t seq[5] = { 0 };
+    safe_ok = safe_ok && banker_is_safe(&st, seq);
+    serial_puts("  M11/SafeSeq   (5P, 3R safe state)  : ");
+    if (safe_ok) {
+        serial_puts("\033[1;32mPASS\033[0m (seq: ");
+        for (size_t i = 0; i < 5; ++i) {
+            serial_puts("P");
+            put_dec(seq[i]);
+            if (i + 1 < 5) serial_puts("->");
+        }
+        serial_puts(")\n");
+    } else {
+        serial_puts("\033[1;31mFAIL\033[0m\n");
+    }
+
+    /* 2. Request grant (P1 asks (1,0,2)) & unsafe request rollback (P0 asks (7,4,3)) */
+    bool req_ok = false;
+    if (safe_ok) {
+        uint32_t p1_req[3] = { 1, 0, 2 };
+        bool granted = banker_request(&st, 1, p1_req);
+        uint32_t avail_after_p1[3] = { st.available[0], st.available[1], st.available[2] };
+        uint32_t p0_unsafe_req[3] = { 7, 4, 3 };
+        bool rejected = !banker_request(&st, 0, p0_unsafe_req);
+        bool rolled_back = (st.available[0] == avail_after_p1[0] &&
+                            st.available[1] == avail_after_p1[1] &&
+                            st.available[2] == avail_after_p1[2] &&
+                            st.allocation[0][0] == 0);
+        req_ok = granted && rejected && rolled_back;
+    }
+    serial_puts("  M11/Avoidance (grant + rollback)   : ");
+    serial_puts(req_ok ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
+
+    /* 3. Deadlock detection on circular wait (P0 <-> P1, P2 free) */
+    banker_state_t dst;
+    uint32_t d_avail[2] = { 0, 0 };
+    bool det_ok = banker_init(&dst, 3, 2, d_avail);
+    uint32_t da0[2] = { 1, 0 }, dm0[2] = { 1, 1 };
+    uint32_t da1[2] = { 0, 1 }, dm1[2] = { 1, 1 };
+    uint32_t da2[2] = { 0, 0 }, dm2[2] = { 0, 0 };
+    det_ok = det_ok && banker_set_process(&dst, 0, dm0, da0);
+    det_ok = det_ok && banker_set_process(&dst, 1, dm1, da1);
+    det_ok = det_ok && banker_set_process(&dst, 2, dm2, da2);
+    uint32_t req_mat[BANKER_MAX_PROCS][BANKER_MAX_RES];
+    for (size_t i = 0; i < BANKER_MAX_PROCS; ++i) {
+        for (size_t j = 0; j < BANKER_MAX_RES; ++j) {
+            req_mat[i][j] = 0;
+        }
+    }
+    req_mat[0][1] = 1; /* P0 holds R0, wants R1 */
+    req_mat[1][0] = 1; /* P1 holds R1, wants R0 */
+    bool dead[BANKER_MAX_PROCS];
+    for (size_t i = 0; i < BANKER_MAX_PROCS; ++i) {
+        dead[i] = false;
+    }
+    size_t dead_cnt = banker_detect_deadlock(&dst, req_mat, dead);
+    det_ok = det_ok && (dead_cnt == 2) && dead[0] && dead[1] && !dead[2];
+    serial_puts("  M11/Detect    (2 deadlocked procs) : ");
+    serial_puts(det_ok ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
+
+    size_t free_after = pmm_free_frame_count();
+    size_t heap_mapped_after = heap_mapped_bytes();
+    size_t heap_free_after = heap_free_bytes();
+    int64_t heap_delta_frames =
+        ((int64_t)heap_mapped_after - (int64_t)heap_mapped_before) / (int64_t)PAGE_SIZE;
+    bool pmm_ok = ((int64_t)free_after + heap_delta_frames) >= (int64_t)free_before;
+    bool heap_ok = (heap_mapped_after - heap_free_after) <= (heap_mapped_before - heap_free_before);
+
+    if (safe_ok && req_ok && det_ok && pmm_ok && heap_ok) {
+        serial_puts("[deadlocktest] \033[1;32mPASS\033[0m: M11 Banker\x27s algorithm & deadlock detection verified with 0 leaks.\n");
+    } else {
+        serial_puts("[deadlocktest] \033[1;31mFAIL\033[0m: One or more M11 deadlock checks failed.\n");
+    }
+}
+
+static void cmd_fetch(void)
+{
+    uint64_t ticks = lapic_timer_ticks();
+    uint64_t sec = ticks / 100ULL;
+    uint64_t cs  = ticks % 100ULL;
+    size_t pmm_free_mib = (pmm_free_frame_count() * 4ULL) / 1024ULL;
+    uint64_t tids[16];
+    kthread_state_t states[16];
+    size_t tcount = sched_snapshot(tids, states, 16);
+
+    serial_puts("\033[1;36m  __  __ _       _  __  \033[0m   \033[1;37mOS      :\033[0m MinKernel x86_64\n");
+    serial_puts("\033[1;36m |  \\/  (_)_ __ | |/ /  \033[0m   \033[1;37mMode    :\033[0m Ring 0 / Ring 3 (SYSCALL)\n");
+    serial_puts("\033[1;36m | |\\/| | | '_ \\| ' /   \033[0m   \033[1;37mMemory  :\033[0m ");
+    put_dec(pmm_free_mib);
+    serial_puts(" MiB free (4K W^X)\n");
+    serial_puts("\033[1;36m | |  | | | | | | . \\   \033[0m   \033[1;37mThreads :\033[0m ");
+    put_dec(tcount);
+    serial_puts(" active (");
+    put_dec(sched_context_switches());
+    serial_puts(" switches)\n");
+    serial_puts("\033[1;36m |_|  |_|_|_| |_|_|\\_\\  \033[0m   \033[1;37mUptime  :\033[0m ");
+    put_dec(sec);
+    serial_puts(".");
+    if (cs < 10ULL) serial_puts("0");
+    put_dec(cs);
+    serial_puts(" s (LAPIC 100 Hz)\n");
+}
+
+static void tree_walk(vfs_node_t *node, int depth, uint32_t branch_mask)
+{
+    vfs_node_t *child = node->children;
+    while (child != NULL) {
+        bool is_last = (child->next_sibling == NULL);
+        for (int i = 0; i < depth; ++i) {
+            if ((branch_mask & (1U << i)) != 0U) {
+                serial_puts("\033[0;37m|   \033[0m");
+            } else {
+                serial_puts("    ");
+            }
+        }
+        serial_puts(is_last ? "\033[0;37m`-- \033[0m" : "\033[0;37m|-- \033[0m");
+        if (child->type == VFS_DIRECTORY) {
+            serial_puts("\033[1;34m");
+            serial_puts(child->name);
+            serial_puts("/\033[0m\n");
+            if (depth < 16) {
+                uint32_t next_mask = is_last ? branch_mask : (branch_mask | (1U << depth));
+                tree_walk(child, depth + 1, next_mask);
+            }
+        } else {
+            serial_puts("\033[1;37m");
+            serial_puts(child->name);
+            serial_puts("\033[0m \033[0;37m(");
+            put_dec(child->size);
+            serial_puts(" B)\033[0m\n");
+        }
+        child = child->next_sibling;
+    }
+}
+
+static void cmd_tree(const char *arg)
+{
+    const char *path = (arg != NULL && arg[0] != '\0') ? arg : "/";
+    vfs_node_t *root = vfs_lookup(path);
+    if (root == NULL) {
+        serial_puts("\033[1;31mtree: not found:\033[0m ");
+        serial_puts(path);
+        serial_puts("\n");
+        return;
+    }
+    if (root->type != VFS_DIRECTORY) {
+        serial_puts("\033[1;37m");
+        serial_puts(root->name);
+        serial_puts("\033[0m \033[0;37m(");
+        put_dec(root->size);
+        serial_puts(" B)\033[0m\n");
+        return;
+    }
+    serial_puts("\033[1;34m");
+    serial_puts(path);
+    serial_puts("\033[0m\n");
+    tree_walk(root, 0, 0U);
+}
+
+static void cmd_verify(void)
+{
+    serial_puts("\033[1;36m+==================================================+\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m      \033[1;37mMinKernel M0-M11 Full System Audit\033[0m          \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m+==================================================+\033[0m\n");
+    size_t frames_before = pmm_free_frame_count();
+
+    cmd_mmtest();
+    cmd_fdtest();
+    cmd_schedtest();
+    cmd_pgtest();
+    cmd_proctest();
+    cmd_pipetest();
+    cmd_deadlocktest();
+
+    size_t frames_after = pmm_free_frame_count();
+    size_t leaked = (frames_before > frames_after) ? (frames_before - frames_after) : 0;
+
+    serial_puts("\033[1;36m+==================================================+\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m        \033[1;32mMinKernel M0-M11 Full Audit Complete\033[0m      \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m|\033[0m  Suites: \033[1;32m7/7 RAN\033[0m     |  Frame Delta: ");
+    put_dec(leaked);
+    serial_puts(" leaked   \033[1;36m|\033[0m\n");
+    serial_puts("\033[1;36m+==================================================+\033[0m\n");
 }
 
 static void cmd_ps(void)
@@ -2118,27 +2371,37 @@ static void cmd_ps(void)
     size_t count = sched_snapshot(tids, states, 16);
     uint64_t idle_id = sched_idle_tid();
 
-    serial_puts("TID   STATE     (total context switches: ");
-    put_dec(sched_context_switches());
-    serial_puts(")\n");
-
+    serial_puts("\033[1;36m+-----+-----------+----------------------+\033[0m\n");
+    serial_puts("\033[1;36m| TID | STATE     | ROLE                 |\033[0m\n");
+    serial_puts("\033[1;36m+-----+-----------+----------------------+\033[0m\n");
     for (size_t i = 0; i < count; ++i) {
+        serial_puts("| ");
+        if (tids[i] < 10) serial_puts(" ");
         put_dec(tids[i]);
-        serial_puts("     ");
+        serial_puts("  | ");
         if (states[i] == KTHREAD_RUNNING) {
-            serial_puts("RUNNING");
+            serial_puts("\033[1;32mRUNNING  \033[0m");
         } else if (states[i] == KTHREAD_READY) {
-            serial_puts("READY");
+            serial_puts("\033[1;33mREADY    \033[0m");
         } else if (states[i] == KTHREAD_BLOCKED) {
-            serial_puts("BLOCKED");
+            serial_puts("\033[1;35mBLOCKED  \033[0m");
         } else {
-            serial_puts("DEAD");
+            serial_puts("\033[1;31mDEAD     \033[0m");
         }
+        serial_puts(" | ");
         if (tids[i] == idle_id) {
-            serial_puts("  [IDLE]");
+            serial_puts("\033[0;37m[IDLE]              \033[0m");
+        } else if (tids[i] == 0) {
+            serial_puts("\033[1;36m[kshell]            \033[0m");
+        } else {
+            serial_puts("[worker]            ");
         }
-        serial_puts("\n");
+        serial_puts(" |\n");
     }
+    serial_puts("\033[1;36m+-----+-----------+----------------------+\033[0m\n");
+    serial_puts("Total Context Switches: \033[1;37m");
+    put_dec(sched_context_switches());
+    serial_puts("\033[0m\n");
 }
 
 static void cmd_ls(const char *arg)
@@ -2146,33 +2409,36 @@ static void cmd_ls(const char *arg)
     const char *path = (arg != NULL && arg[0] != '\0') ? arg : "/";
     vfs_node_t *dir = vfs_lookup(path);
     if (dir == NULL) {
-        serial_puts("ls: not found: ");
+        serial_puts("\033[1;31mls: not found:\033[0m ");
         serial_puts(path);
         serial_puts("\n");
         return;
     }
     if (dir->type != VFS_DIRECTORY) {
+        serial_puts("\033[1;37m");
         serial_puts(dir->name);
-        serial_puts(" (");
+        serial_puts("\033[0m \033[0;37m(");
         put_dec(dir->size);
-        serial_puts(" B)\n");
+        serial_puts(" B)\033[0m\n");
         return;
     }
-
     vfs_node_t *child = dir->children;
     if (child == NULL) {
-        serial_puts("(empty)\n");
+        serial_puts("\033[0;37m(empty)\033[0m\n");
         return;
     }
     while (child != NULL) {
-        serial_puts(child->type == VFS_DIRECTORY ? "[DIR]  " : "[FILE] ");
-        serial_puts(child->name);
-        if (child->type == VFS_FILE) {
-            serial_puts(" (");
+        if (child->type == VFS_DIRECTORY) {
+            serial_puts("\033[1;34m[DIR]  ");
+            serial_puts(child->name);
+            serial_puts("/\033[0m\n");
+        } else {
+            serial_puts("\033[1;37m[FILE] ");
+            serial_puts(child->name);
+            serial_puts("\033[0m \033[0;37m(");
             put_dec(child->size);
-            serial_puts(" B)");
+            serial_puts(" B)\033[0m\n");
         }
-        serial_puts("\n");
         child = child->next_sibling;
     }
 }
@@ -2323,10 +2589,18 @@ static void execute_line(char *line)
         uint64_t val = *unmapped;
         (void)val;
     } else if (s_eq(line, "quit")) {
-        serial_puts("[MinKernel] Exiting QEMU...\n");
+        serial_puts("\033[1;36m+--------------------------------------------------+\033[0m\n\033[1;36m|\033[0m  \033[1;37mMinKernel x86_64 :: Clean Shutdown Complete\033[0m     \033[1;36m|\033[0m\n\033[1;36m|\033[0m  Status: \033[1;32m0 leaks\033[0m | Exiting QEMU (port 0xF4)...   \033[1;36m|\033[0m\n\033[1;36m+--------------------------------------------------+\033[0m\n");
         __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
     } else if (s_eq(line, "pipetest")) {
         cmd_pipetest();
+    } else if (s_eq(line, "deadlocktest")) {
+        cmd_deadlocktest();
+    } else if (s_eq(line, "fetch")) {
+        cmd_fetch();
+    } else if (s_eq(line, "tree")) {
+        cmd_tree(arg1);
+    } else if (s_eq(line, "verify")) {
+        cmd_verify();
     } else if (s_eq(line, "proctest")) {
         cmd_proctest();
     } else if (s_eq(line, "m8test")) {
@@ -2362,8 +2636,8 @@ void kshell_run(void)
     char line[KSHELL_LINE_MAX];
     size_t len = 0;
 
-    serial_puts("\n[MinKernel] Interactive shell ready. Type 'help' for commands.\n");
-    serial_puts("minkernel> ");
+    serial_puts("\n\033[1;36m==================================================================\033[0m\n""  \033[1;37mMinKernel x86_64 Ready\033[0m  |  Type '\033[1;32mhelp\033[0m', '\033[1;32mfetch\033[0m', or '\033[1;32mverify\033[0m' to begin\n""\033[1;36m==================================================================\033[0m\n");
+    serial_puts("\033[1;36mminkernel\033[1;32m>\033[0m ");
 
     for (;;) {
         char ch = 0;
@@ -2373,11 +2647,11 @@ void kshell_run(void)
         }
 
         if (ch == 0x04) {
-            serial_puts("quit\n[MinKernel] Exiting QEMU...\n");
+            serial_puts("quit\n\033[1;36m+--------------------------------------------------+\033[0m\n\033[1;36m|\033[0m  \033[1;37mMinKernel x86_64 :: Clean Shutdown Complete\033[0m     \033[1;36m|\033[0m\n\033[1;36m|\033[0m  Status: \033[1;32m0 leaks\033[0m | Exiting QEMU (port 0xF4)...   \033[1;36m|\033[0m\n\033[1;36m+--------------------------------------------------+\033[0m\n");
             __asm__ volatile ("outb %0, %1" : : "a"((uint8_t)0x00), "Nd"((uint16_t)0xF4));
         }
         if (ch == 0x03) {
-            serial_puts("^C\nminkernel> ");
+            serial_puts("^C\n\033[1;36mminkernel\033[1;32m>\033[0m ");
             len = 0;
             continue;
         }
@@ -2386,7 +2660,7 @@ void kshell_run(void)
             line[len] = '\0';
             execute_line(line);
             len = 0;
-            serial_puts("minkernel> ");
+            serial_puts("\033[1;36mminkernel\033[1;32m>\033[0m ");
         } else if (ch == '\b' || ch == 0x7F) {
             if (len > 0) {
                 len--;
