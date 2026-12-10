@@ -74,6 +74,7 @@ static void cmd_help(void)
         "   |-- \033[1;32mps\033[0m                 Active processes & thread states\n"
         "   |-- \033[1;32mtree / ls [path]\033[0m   Explore the in-memory filesystem\n"
         "   |-- \033[1;32mcat / write / rm\033[0m   Read, write & manage VFS files (mkdir, touch)\n"
+        "   |-- \033[1;32mclear\033[0m              Clear terminal screen\n"
         "   \\-- \033[1;32muname / quit\033[0m       Kernel uptime / clean zero-leak shutdown\n\n"
         "  \033[1;35m[ EXECUTION & ISOLATION ]\033[0m\n"
         "   |-- \033[1;32mexec <path>\033[0m        Run Ring 3 ELF64 binary (/bin/hello, /bin/sysinfo)\n"
@@ -87,7 +88,7 @@ static void cmd_help(void)
         "   |-- \033[1;32mdeadlocktest\033[0m       Banker's algorithm & circular-wait detection\n"
         "   |-- \033[1;32mpipetest\033[0m           Blocking UNIX pipe & EPIPE IPC tests\n"
         "   |-- \033[1;32mproctest\033[0m           Process spawn, wait & address-space cleanup\n"
-        "   \\-- \033[1;32mm8test\033[0m             Deep stress suite (mm, fd, sched, pg, vfs, elf)\n\n"
+        "   \\-- \033[1;32mstresstest\033[0m         Deep stress suite (mm, fd, sched, pg, vfs, elf)\n\n"
     );
 }
 
@@ -1863,9 +1864,9 @@ static bool m8_test_m7_elf_hardening(void)
            (pmm_free_frame_count() == frames_after_warm);
 }
 
-static void cmd_m8test(void)
+static void cmd_stresstest(void)
 {
-    serial_puts("[m8test] Running M0-M8 hardening & stress verification...\n");
+    serial_puts("[stresstest] Running M0-M8 hardening & stress verification...\n");
     bool ok0 = m8_test_m0_heap();
     serial_puts("  M0/Heap (align, overflow, coalesce): ");
     serial_puts(ok0 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
@@ -1899,9 +1900,9 @@ static void cmd_m8test(void)
     serial_puts(ok7 ? "\033[1;32mPASS\033[0m\n" : "\033[1;31mFAIL\033[0m\n");
 
     if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
-        serial_puts("[m8test] \033[1;32mPASS\033[0m: All M0-M8 hardening & stress suites verified with 0 leaks.\n");
+        serial_puts("[stresstest] \033[1;32mPASS\033[0m: All M0-M8 hardening & stress suites verified with 0 leaks.\n");
     } else {
-        serial_puts("[m8test] \033[1;31mFAIL\033[0m: One or more M0-M8 suites failed.\n");
+        serial_puts("[stresstest] \033[1;31mFAIL\033[0m: One or more M0-M8 suites failed.\n");
     }
 }
 
@@ -2965,8 +2966,10 @@ static void execute_line(char *line)
         cmd_pagesim(arg1);
     } else if (s_eq(line, "proctest")) {
         cmd_proctest();
-    } else if (s_eq(line, "m8test")) {
-        cmd_m8test();
+    } else if (s_eq(line, "stresstest")) {
+        cmd_stresstest();
+    } else if (s_eq(line, "clear")) {
+        serial_puts("\033[2J\033[H");
     } else if (s_eq(line, "pgtest")) {
         cmd_pgtest();
     } else if (s_eq(line, "fdtest")) {
